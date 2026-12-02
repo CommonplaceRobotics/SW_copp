@@ -13,6 +13,7 @@ and `solve` names when that is natural for C++.
 | `copp2_socp` | 2 | convex | Clarabel SOCP | conic formulation and diagnostics |
 | `topp3_lp` | 3 | time | Clarabel LP | linearized TOPP3 baseline |
 | `topp3_socp` | 3 | time | Clarabel SOCP | iterative convex refinement |
+| `topp3_fast` | 3 | time | controllable sets | fast rest-to-rest TOPP3 for time-critical use |
 | `copp3_socp` | 3 | convex | Clarabel SOCP | third-order convex optimization |
 
 ## TOPP2-RA
@@ -166,6 +167,39 @@ if (expert.profile) {
 }
 ```
 
+## TOPP3-Fast
+
+`topp3_fast` is a dedicated rest-to-rest TOPP3 solver without Clarabel. It
+computes controllable-set polygons backward along the path and a greedy
+forward pass, then repeats the pass around the profile it found (default: one
+round). It needs no linearization profile and uses the stored constraint rows
+directly, including the third-order rows. Typical use is a time-critical
+controller where the Clarabel based solvers are too slow.
+
+```cpp
+namespace fast = copp::solver::topp3_fast;
+
+fast::Options options;
+options.max_rounds = 1;        // 2 gives a few percent shorter motions at about twice the time
+options.limit_margin = 0.005;  // keep the continuous motion below the limits between stations
+
+auto result = fast::solve(robot.constraints(), 0, s.size(), {}, copp::Boundary3{}, options);
+auto time = copp::interpolation::s_to_t_topp3(s, result.profile);
+// result.status is Converged, MaxRounds or Degraded (feasible but conservative).
+```
+
+Notes:
+
+- Only rest-to-rest boundaries (`a = b = 0` at both ends) are supported; other
+  values throw `copp::Error`.
+- The profile uses one stationary interval at each end (`num_stationary = (1, 1)`),
+  like the Clarabel based TOPP3 solvers, and works with `s_to_t_topp3`,
+  `t_to_s_topp3` and `exceed_topp3`.
+- The solver is deterministic. If no profile exists for the nominal limits, it
+  retries with slightly smaller limits and reports `Status::Degraded`.
+- `bindings/cpp/examples/bench_topp3_fast.cpp` measures the solve time on the
+  target machine for a synthetic six-axis problem.
+
 ## Tutorial Sources
 
 - `bindings/cpp/examples/topp2_ra.cpp`
@@ -173,4 +207,6 @@ if (expert.profile) {
 - `bindings/cpp/examples/copp2_socp.cpp`
 - `bindings/cpp/examples/topp3_lp.cpp`
 - `bindings/cpp/examples/topp3_socp.cpp`
+- `bindings/cpp/examples/topp3_fast.cpp`
 - `bindings/cpp/examples/copp3_socp.cpp`
+- `bindings/cpp/examples/bench_topp3_fast.cpp`

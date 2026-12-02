@@ -16,6 +16,7 @@
 //! This module re-exports public APIs from all submodules for user convenience.
 
 pub(crate) mod exact_interval;
+pub(crate) mod fast3;
 pub(crate) mod formulation;
 pub(crate) mod interpolation;
 pub(crate) mod opt3;

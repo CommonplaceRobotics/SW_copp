@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- [Rust, C++] Added the fast rest-to-rest TOPP3 solver `solver::topp3_fast` (`topp3_fast` in Rust, `copp::solver::topp3_fast::solve` in C++). It builds controllable-set polygons backward along the path and runs a greedy forward pass, without Clarabel, so it needs no linearization profile and solves problems of about 1000 stations in a few milliseconds. Options select the number of linearization rounds, a `limit_margin` that tightens all limits, and the polygon size; the result reports `Converged`, `MaxRounds` or `Degraded` (feasible with slightly smaller limits) instead of failing. Only rest-to-rest boundaries are supported for now.
+- [C++] Added the examples `topp3_fast` and `bench_topp3_fast`; the latter measures the solve time on the target machine for a synthetic six-axis problem with cartesian rows.
+
+### Changed
+
+- [C++] Matrices passed across the bridge in column-major layout are now copied column by column instead of element by element.
+
 ## [0.2.3]
 
 ### Breaking

@@ -17,5 +17,6 @@
 #include "copp/solver/reach_set2.hpp"
 #include "copp/solver/topp2_ra.hpp"
 #include "copp/solver/topp3.hpp"
+#include "copp/solver/topp3_fast.hpp"
 #include "copp/solver/topp3_lp.hpp"
 #include "copp/solver/topp3_socp.hpp"

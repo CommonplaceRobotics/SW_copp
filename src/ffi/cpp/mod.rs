@@ -154,6 +154,19 @@ pub mod ffi {
         num_stationary_end: usize,
     }
 
+    /// Internal option bundle of the fast TOPP3 solver (`solver::topp3_fast`).
+    struct Topp3FastOptionsBridge {
+        max_rounds: u32,
+        rel_improvement_stop: f64,
+        limit_margin: f64,
+        margin: f64,
+        anchor_floor_rel: f64,
+        working_set_utilization: f64,
+        working_set_keep: u32,
+        max_poly_vertices: u32,
+        anchor_scale: f64,
+    }
+
     /// Internal scalar part of a waypoint-fitting configuration.
     ///
     /// Fields mirror Rust `SmoothingConfig` and public C++
@@ -270,6 +283,7 @@ pub mod ffi {
         type SmoothingReportResult;
         type Copp2SocpResult;
         type Topp3SolverResult;
+        type Topp3FastSolverResult;
         type TimeProfile2Result;
         type VecF64Result;
 
@@ -576,6 +590,27 @@ pub mod ffi {
             num_stationary_max_end: usize,
             a_linearization_floor: f64,
         ) -> Result<Topp3ProblemInfoBridge>;
+        // Fast TOPP3 (backward controllable sets). Works directly on the stored constraint
+        // rows; no linearization is prepared. `a_init` may be empty.
+        fn topp3_fast_solve(
+            self: &RobotHandle,
+            idx_s_start: usize,
+            s_len: usize,
+            a_init: &[f64],
+            a_start: f64,
+            a_final: f64,
+            b_start: f64,
+            b_final: f64,
+            options: Topp3FastOptionsBridge,
+        ) -> Result<Box<Topp3FastSolverResult>>;
+        fn profile_a(self: &Topp3FastSolverResult) -> &[f64];
+        fn profile_b(self: &Topp3FastSolverResult) -> &[f64];
+        fn profile_num_stationary_start(self: &Topp3FastSolverResult) -> usize;
+        fn profile_num_stationary_end(self: &Topp3FastSolverResult) -> usize;
+        fn status(self: &Topp3FastSolverResult) -> u8;
+        fn passes(self: &Topp3FastSolverResult) -> usize;
+        fn round_times(self: &Topp3FastSolverResult) -> &[f64];
+        fn timing_ms(self: &Topp3FastSolverResult) -> &[f64];
         fn topp3_lp_solve(
             self: &mut RobotHandle,
             idx_s_start: usize,
@@ -1643,12 +1678,27 @@ fn matrix_from_bridge(
         ));
     }
 
-    Ok(DMatrix::from_fn(desc.rows, desc.cols, |row, col| {
-        if desc.layout == 0 {
-            data[row + col * desc.leading_dim]
-        } else {
-            data[col + row * desc.leading_dim]
+    if desc.layout == 0 {
+        // column-major (the library's own layout): copy whole columns instead of element by element
+        if desc.leading_dim == desc.rows {
+            return Ok(DMatrix::from_column_slice(
+                desc.rows,
+                desc.cols,
+                &data[..desc.rows * desc.cols],
+            ));
         }
+        let mut matrix = DMatrix::zeros(desc.rows, desc.cols);
+        for col in 0..desc.cols {
+            let start = col * desc.leading_dim;
+            matrix
+                .column_mut(col)
+                .copy_from_slice(&data[start..start + desc.rows]);
+        }
+        return Ok(matrix);
+    }
+
+    Ok(DMatrix::from_fn(desc.rows, desc.cols, |row, col| {
+        data[col + row * desc.leading_dim]
     }))
 }
 
@@ -3234,6 +3284,108 @@ impl RobotHandle {
             )
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+}
+
+/// Result of the fast TOPP3 solver copied across the private C++ bridge.
+pub struct Topp3FastSolverResult {
+    profile: Profile3rdResult,
+    status: u8,
+    passes: usize,
+    round_times: Vec<f64>,
+    timing_ms: Vec<f64>,
+}
+
+impl Topp3FastSolverResult {
+    fn profile_a(&self) -> &[f64] {
+        self.profile.a()
+    }
+
+    fn profile_b(&self) -> &[f64] {
+        self.profile.b()
+    }
+
+    fn profile_num_stationary_start(&self) -> usize {
+        self.profile.num_stationary_start()
+    }
+
+    fn profile_num_stationary_end(&self) -> usize {
+        self.profile.num_stationary_end()
+    }
+
+    /// `0 = Converged`, `1 = MaxRounds`, `2 = Degraded`.
+    fn status(&self) -> u8 {
+        self.status
+    }
+
+    fn passes(&self) -> usize {
+        self.passes
+    }
+
+    fn round_times(&self) -> &[f64] {
+        &self.round_times
+    }
+
+    /// `[setup, light topp2, linearize, backward, forward]` in milliseconds.
+    fn timing_ms(&self) -> &[f64] {
+        &self.timing_ms
+    }
+}
+
+impl RobotHandle {
+    /// Solve TOPP3 with the fast backward-controllable-set solver.
+    #[allow(clippy::too_many_arguments)]
+    fn topp3_fast_solve(
+        &self,
+        idx_s_start: usize,
+        s_len: usize,
+        a_init: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        options: ffi::Topp3FastOptionsBridge,
+    ) -> Result<Box<Topp3FastSolverResult>, String> {
+        use crate::solver::topp3_fast::{Topp3FastOptions, Topp3FastStatus, topp3_fast};
+        let options = Topp3FastOptions {
+            max_rounds: options.max_rounds as usize,
+            rel_improvement_stop: options.rel_improvement_stop,
+            limit_margin: options.limit_margin,
+            margin: options.margin,
+            anchor_floor_rel: options.anchor_floor_rel,
+            working_set_utilization: options.working_set_utilization,
+            working_set_keep: options.working_set_keep as usize,
+            max_poly_vertices: options.max_poly_vertices as usize,
+            anchor_scale: options.anchor_scale,
+        };
+        let result = topp3_fast(
+            &self.inner.constraints,
+            idx_s_start,
+            s_len,
+            if a_init.is_empty() { None } else { Some(a_init) },
+            (a_start, a_final),
+            (b_start, b_final),
+            &options,
+        )
+        .map_err(|error| error.to_string())?;
+        let timing = &result.timing;
+        Ok(Box::new(Topp3FastSolverResult {
+            profile: Profile3rdResult::from(result.profile),
+            status: match result.status {
+                Topp3FastStatus::Converged => 0,
+                Topp3FastStatus::MaxRounds => 1,
+                Topp3FastStatus::Degraded => 2,
+            },
+            passes: result.passes,
+            round_times: result.round_times.clone(),
+            timing_ms: vec![
+                timing.setup_ms,
+                timing.topp2_ms,
+                timing.linearize_ms,
+                timing.backward_ms,
+                timing.forward_ms,
+            ],
+        }))
     }
 }
 

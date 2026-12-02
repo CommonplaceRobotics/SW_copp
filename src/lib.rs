@@ -148,6 +148,12 @@ pub mod solver {
         pub use crate::topp3_basic::*;
     }
 
+    /// Fast TOPP3 solver based on backward controllable sets (prototype).
+    pub mod topp3_fast {
+        pub use crate::copp::copp3::fast3::*;
+        pub use crate::topp3_basic::*;
+    }
+
     /// TOPP3 SOCP backend (Clarabel).
     ///
     /// Input: TOPP3 problem + SOCP/Clarabel options.

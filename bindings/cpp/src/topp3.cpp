@@ -9,6 +9,7 @@
 // solver calls.
 
 #include "copp/solver/copp3_socp.hpp"
+#include "copp/solver/topp3_fast.hpp"
 #include "copp/solver/topp3_lp.hpp"
 #include "copp/solver/topp3_socp.hpp"
 
@@ -647,3 +648,66 @@ namespace copp::solver::copp3_socp
     }
 
 } // namespace copp::solver::copp3_socp
+
+namespace copp::solver::topp3_fast
+{
+
+    Result solve(
+        ConstraintsRef constraints,
+        std::size_t idx_s_start,
+        std::size_t s_len,
+        Span<const double> a_init,
+        Boundary3 boundary,
+        const Options &options)
+    {
+        auto *handle = checked_handle(constraints);
+        copp::bridge::Topp3FastOptionsBridge bridge_options{};
+        bridge_options.max_rounds = static_cast<std::uint32_t>(options.max_rounds);
+        bridge_options.rel_improvement_stop = options.rel_improvement_stop;
+        bridge_options.limit_margin = options.limit_margin;
+        bridge_options.margin = options.margin;
+        bridge_options.anchor_floor_rel = options.anchor_floor_rel;
+        bridge_options.working_set_utilization = options.working_set_utilization;
+        bridge_options.working_set_keep = static_cast<std::uint32_t>(options.working_set_keep);
+        bridge_options.max_poly_vertices = static_cast<std::uint32_t>(options.max_poly_vertices);
+        bridge_options.anchor_scale = options.anchor_scale;
+
+        auto raw = call_bridge([&]
+                               { return handle->topp3_fast_solve(
+                                     idx_s_start,
+                                     s_len,
+                                     to_rust_slice(a_init),
+                                     boundary.a_start,
+                                     boundary.a_final,
+                                     boundary.b_start,
+                                     boundary.b_final,
+                                     bridge_options); });
+
+        Result out;
+        out.profile = Profile3rd{
+            copy_slice(raw->profile_a()),
+            copy_slice(raw->profile_b()),
+            raw->profile_num_stationary_start(),
+            raw->profile_num_stationary_end(),
+        };
+        switch (raw->status())
+        {
+        case 0:
+            out.status = Status::Converged;
+            break;
+        case 1:
+            out.status = Status::MaxRounds;
+            break;
+        case 2:
+            out.status = Status::Degraded;
+            break;
+        default:
+            throw copp::Error(copp::Status::bridge_error, "unsupported topp3_fast status");
+        }
+        out.passes = raw->passes();
+        out.round_times = copy_slice(raw->round_times());
+        out.timing_ms = copy_slice(raw->timing_ms());
+        return out;
+    }
+
+} // namespace copp::solver::topp3_fast
