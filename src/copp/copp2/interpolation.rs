@@ -133,7 +133,11 @@ pub fn s_to_t_topp2(s: &[f64], a: &[f64], t0: f64) -> Result<(f64, Vec<f64>), Co
         t_prev += *t;
         *t = t_prev;
     }
-    if !t_prev.is_finite() || t_s.iter().any(|value| !value.is_finite()) {
+    // Every entry of `t_s` is `t0` (checked finite above) or a partial sum of
+    // the accumulation that ends in `t_prev`. A partial sum that is NaN or
+    // infinite cannot become finite again by adding further terms, so the
+    // final sum being finite implies that all of them are.
+    if !t_prev.is_finite() {
         return Err(CoppError::InvalidInput(
             "s_to_t_topp2".into(),
             "computed time profile contains NaN or infinity".into(),

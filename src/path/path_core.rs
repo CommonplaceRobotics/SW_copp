@@ -957,6 +957,53 @@ impl SerialProbe {
     }
 }
 
+/// Destination of one evaluated sample in the column-major output buffers.
+struct JetColumn<'a> {
+    jets: &'a [Jet3],
+    /// Offset of the column in every buffer.
+    at: usize,
+    q: &'a mut [f64],
+    dq: Option<&'a mut [f64]>,
+    ddq: Option<&'a mut [f64]>,
+    dddq: Option<&'a mut [f64]>,
+}
+
+impl JetColumn<'_> {
+    /// Split `rows` jets into the value and derivative buffers that are present.
+    ///
+    /// # Safety
+    /// `jets` must hold `rows` elements and every buffer `rows` elements at `at`.
+    #[inline(always)]
+    unsafe fn write(self, rows: usize) {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let jets = self.jets.as_ptr();
+            let q = self.q.as_mut_ptr().add(self.at);
+            for row in 0..rows {
+                *q.add(row) = (*jets.add(row)).v;
+            }
+            if let Some(b) = self.dq {
+                let b = b.as_mut_ptr().add(self.at);
+                for row in 0..rows {
+                    *b.add(row) = (*jets.add(row)).d1;
+                }
+            }
+            if let Some(b) = self.ddq {
+                let b = b.as_mut_ptr().add(self.at);
+                for row in 0..rows {
+                    *b.add(row) = (*jets.add(row)).d2;
+                }
+            }
+            if let Some(b) = self.dddq {
+                let b = b.as_mut_ptr().add(self.at);
+                for row in 0..rows {
+                    *b.add(row) = (*jets.add(row)).d3;
+                }
+            }
+        }
+    }
+}
+
 /// Evaluate a parametric path into pre-allocated column-major buffers.
 ///
 /// Validate + AD-evaluate + write in one pass, directly into the output buffers.
@@ -972,33 +1019,51 @@ fn eval_parametric(
     let n = s_values.len();
     let (mut dq, mut ddq, mut dddq) = (dq.as_deref_mut(), ddq.as_deref_mut(), dddq.as_deref_mut());
 
+    // The serial loop writes whole columns without per-column bounds checks;
+    // every buffer present must therefore hold `n` columns.
+    let total = n * dim;
+    assert!(
+        q.len() == total
+            && dq.as_deref().is_none_or(|b| b.len() == total)
+            && ddq.as_deref().is_none_or(|b| b.len() == total)
+            && dddq.as_deref().is_none_or(|b| b.len() == total)
+    );
+    let eval_fn_ref: &(dyn Fn(Jet3) -> Vec<Jet3> + Send + Sync) = &**eval_fn;
+
     let probe = SerialProbe::new();
     let mut done = 0;
     while done < n && !probe.go_parallel(done, n) {
         let end = (done + SERIAL_BLOCK).min(n);
-        for j in done..end {
-            let s_curr = path.validate_s(s_values[j], j)?;
-            let vals = eval_fn(Jet3::seed(s_curr));
+        for (j, &s_raw) in s_values[done..end].iter().enumerate() {
+            let j = done + j;
+            let s_curr = path.validate_s(s_raw, j)?;
+            let vals = eval_fn_ref(Jet3::seed(s_curr));
             if vals.len() != dim {
                 return Err(PathError::DimensionMismatch);
             }
-            let base = j * dim;
-            for (i, jet) in vals.iter().enumerate() {
-                q[base + i] = jet.v;
-            }
-            if let Some(b) = dq.as_deref_mut() {
-                for (i, jet) in vals.iter().enumerate() {
-                    b[base + i] = jet.d1;
-                }
-            }
-            if let Some(b) = ddq.as_deref_mut() {
-                for (i, jet) in vals.iter().enumerate() {
-                    b[base + i] = jet.d2;
-                }
-            }
-            if let Some(b) = dddq.as_deref_mut() {
-                for (i, jet) in vals.iter().enumerate() {
-                    b[base + i] = jet.d3;
+            let column = JetColumn {
+                jets: &vals,
+                at: j * dim,
+                q: &mut *q,
+                dq: dq.as_deref_mut(),
+                ddq: ddq.as_deref_mut(),
+                dddq: dddq.as_deref_mut(),
+            };
+            // SAFETY: `vals` holds `dim` jets, and `j < n` puts the column
+            // `j * dim..(j + 1) * dim` inside every buffer of `n * dim`
+            // elements (asserted above).
+            unsafe {
+                // Passing the row count as a literal for the common small
+                // dimensions lets the row loops unroll.
+                match dim {
+                    1 => column.write(1),
+                    2 => column.write(2),
+                    3 => column.write(3),
+                    4 => column.write(4),
+                    5 => column.write(5),
+                    6 => column.write(6),
+                    7 => column.write(7),
+                    _ => column.write(dim),
                 }
             }
         }

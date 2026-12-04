@@ -113,6 +113,17 @@ pub(crate) fn threhold_approx(x1: f64, x2: f64, abs_tol: f64, rel_tol: f64) -> f
 pub(crate) fn approx_order(x1: f64, x2: f64, abs_tol: f64, rel_tol: f64) -> ApproxOrdering {
     let threshold = threhold_approx(x1, x2, abs_tol, rel_tol);
     let dx = x1 - x2;
+    approx_order_of(dx, threshold)
+}
+
+/// The decision of [`approx_order()`] from its two intermediate values
+/// `dx = x1 - x2` and `threshold`.
+///
+/// For callers that compare the same pair twice under different absolute
+/// tolerances: the difference and the relative part of the threshold are the
+/// same both times and need not be recomputed.
+#[inline(always)]
+pub(crate) fn approx_order_of(dx: f64, threshold: f64) -> ApproxOrdering {
     if dx > threshold {
         ApproxOrdering::Greater
     } else if dx < -threshold {

@@ -192,7 +192,10 @@ impl Lp1dStream {
     /// Add the row `a*x <= b`; `epsilon` is the feasibility tolerance.
     #[inline(always)]
     pub(crate) fn push(&mut self, a: f64, b: f64, epsilon: f64) {
-        if a.abs() < b.abs().clamp(EPS_NORMALIZE, 1.0) * EPS_ZERO {
+        // The clamped factor is at most 1, so the threshold of the zero test
+        // is at most `EPS_ZERO`: a coefficient at or above that is not zero
+        // whatever `b` is, and the threshold is only worked out below it.
+        if a.abs() < EPS_ZERO && a.abs() < b.abs().clamp(EPS_NORMALIZE, 1.0) * EPS_ZERO {
             // 0 <= b. `lp_1d` stops here when this fails; later rows cannot
             // change that verdict, so it is enough to remember it.
             if b < -epsilon {
@@ -204,6 +207,19 @@ impl Lp1dStream {
             }
         } else if b < self.xmin * a {
             self.xmin = b / a;
+        }
+    }
+
+    /// Add the row `0*x <= b`: the same as `push(0.0, b, epsilon)`.
+    ///
+    /// With a coefficient of exactly zero `push` can only reach the test
+    /// `b < -epsilon`: a NaN `b` fails its zero test, and then neither bound
+    /// moves, because every comparison against a NaN is false; that same NaN
+    /// fails `b < -epsilon` as well.
+    #[inline(always)]
+    pub(crate) fn push_zero(&mut self, b: f64, epsilon: f64) {
+        if b < -epsilon {
+            self.infeasible = true;
         }
     }
 
@@ -223,6 +239,13 @@ impl Lp1dStream {
         let (xmax, xmin) = (self.xmax, self.xmin);
         if self.infeasible {
             (f64::NAN, f64::NAN)
+        } else if xmin <= xmax && xmax.abs() < f64::INFINITY {
+            // The regular outcome, decided without the tolerance: the slack
+            // below is `epsilon` or the rounding level, whichever is larger,
+            // and the rounding level is not negative (nor NaN here, as neither
+            // bound is). Adding it to a finite `xmax` cannot take the sum
+            // below `xmax`, hence not below `xmin` either.
+            (xmax, xmin)
         } else if xmin <= xmax + epsilon.max(EPS_ROUNDING * (xmin.abs() + xmax.abs())) {
             if xmin <= xmax {
                 (xmax, xmin)
@@ -880,6 +903,7 @@ pub(crate) fn lp_2d_incre_max_y<W: WarmStartLp2d, const NORMALIZE: bool>(
 /// general routine would either fail or leave the regular path, so the caller
 /// can hand the whole problem to the general solver.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn fast_step_2d<const FLIP: bool>(
     rows: &[(f64, f64, f64)],
     row: usize,
@@ -888,6 +912,7 @@ fn fast_step_2d<const FLIP: bool>(
     epsilon: f64,
     epsilon_1d: f64,
     bound: f64,
+    bound_used: &mut bool,
 ) -> Option<(f64, f64)> {
     let (a, b, c) = rows[row];
     let b = if FLIP { -b } else { b };
@@ -963,12 +988,14 @@ fn fast_step_2d<const FLIP: bool>(
         if xmax.is_finite() {
             xmax
         } else {
+            *bound_used = true;
             xmin.max(bound)
         }
     } else if p < 0.0 {
         if xmin.is_finite() {
             xmin
         } else {
+            *bound_used = true;
             xmax.min(-bound)
         }
     } else if xmin > 0.0 {
@@ -1003,57 +1030,102 @@ pub(crate) fn lp_2d_max_y_warm_fast<const FLIP: bool>(
     x0: (f64, f64),
     epsilon: f64,
 ) -> Option<f64> {
-    const SKIP: usize = 3;
     // A NaN tolerance is left to the general solver, so that below `epsilon`
     // can be compared directly where that solver takes `epsilon.max(..)`.
-    if rows.len() < SKIP || epsilon.is_nan() {
+    if rows.len() < FAST_SKIP || epsilon.is_nan() {
         return None;
     }
     let epsilon_1d = epsilon * EPS_SCALE;
+    match fast_pass_2d::<FLIP>(rows, x0, epsilon, epsilon_1d, LP_BOUND)? {
+        (y, false) => Some(y),
+        (_, true) => fast_grow_2d::<FLIP>(rows, x0, epsilon, epsilon_1d),
+    }
+}
+
+/// Number of leading rows the warm start of [`lp_2d_max_y_warm_fast`] satisfies.
+const FAST_SKIP: usize = 3;
+
+/// The passes of [`lp_2d_max_y_warm_fast`] over the grown boxes, after the one
+/// over the initial box asked for a larger one.
+#[cold]
+#[inline(never)]
+fn fast_grow_2d<const FLIP: bool>(
+    rows: &[(f64, f64, f64)],
+    x0: (f64, f64),
+    epsilon: f64,
+    epsilon_1d: f64,
+) -> Option<f64> {
     let mut box_bound = LP_BOUND;
-    for step in 0..=LP_BOX_GROWTH_STEPS {
-        let mut bound = box_bound;
-        let (mut x, mut y) = x0;
-        if x.is_finite() && y.is_finite() && (x.abs() > bound || y.abs() > bound) {
-            bound = LP_BOX_GROWTH * x.abs().max(y.abs());
-        }
-        if y == LP_BOUND && bound > LP_BOUND {
-            y = bound;
-        }
-        // Rows `0..=last_pivot` have not been tested at the final point.
-        let mut last_pivot = SKIP - 1;
-        for (i, &(a, b, c)) in rows.iter().enumerate().skip(SKIP) {
-            let b = if FLIP { -b } else { b };
-            let ax = a * x;
-            let by = b * y;
-            let residual = ax + by - c;
-            if residual > EPS_ROUNDING * (ax.abs() + by.abs() + c.abs()) {
-                (x, y) = fast_step_2d::<FLIP>(rows, i, x, y, epsilon, epsilon_1d, bound)?;
-                last_pivot = i;
-            }
-        }
-        for &(a, b, c) in &rows[..=last_pivot] {
-            let b = if FLIP { -b } else { b };
-            let ax = a * x;
-            let by = b * y;
-            // `epsilon.max(rounding)` for a non-NaN `epsilon`.
-            let rounding = EPS_ROUNDING * (ax.abs() + by.abs() + c.abs());
-            let slack = if rounding > epsilon {
-                rounding
-            } else {
-                epsilon
-            };
-            let excess = ax + by - c - slack;
-            if excess > 0.0 {
-                return None;
-            }
-        }
-        if !lp_2d_saturated(x, y, bound) || step == LP_BOX_GROWTH_STEPS {
+    for step in 1..=LP_BOX_GROWTH_STEPS {
+        box_bound *= LP_BOX_GROWTH;
+        let (y, grow) = fast_pass_2d::<FLIP>(rows, x0, epsilon, epsilon_1d, box_bound)?;
+        if !grow || step == LP_BOX_GROWTH_STEPS {
             return Some(y);
         }
-        box_bound *= LP_BOX_GROWTH;
     }
     unreachable!()
+}
+
+/// One pass of [`lp_2d_max_y_warm_fast`] over the box of half-width `box_bound`.
+///
+/// Returns the optimal `y` of that pass and whether the box has to grow, or
+/// `None` when the solve leaves the regular path.
+#[inline(always)]
+fn fast_pass_2d<const FLIP: bool>(
+    rows: &[(f64, f64, f64)],
+    x0: (f64, f64),
+    epsilon: f64,
+    epsilon_1d: f64,
+    box_bound: f64,
+) -> Option<(f64, bool)> {
+    let mut bound = box_bound;
+    let (mut x, mut y) = x0;
+    if x.is_finite() && y.is_finite() && (x.abs() > bound || y.abs() > bound) {
+        bound = LP_BOX_GROWTH * x.abs().max(y.abs());
+    }
+    if y == LP_BOUND && bound > LP_BOUND {
+        y = bound;
+    }
+    // Whether this pass read the box anywhere but in the closing saturation
+    // test. The start point reads it through the sentinel.
+    let mut bound_used = x0.1 == LP_BOUND;
+    // Rows `0..=last_pivot` have not been tested at the final point.
+    let mut last_pivot = FAST_SKIP - 1;
+    for (i, &(a, b, c)) in rows.iter().enumerate().skip(FAST_SKIP) {
+        let b = if FLIP { -b } else { b };
+        let ax = a * x;
+        let by = b * y;
+        let residual = ax + by - c;
+        // The rounding level is never negative, so only a positive residual
+        // can exceed it.
+        if residual > 0.0 && residual > EPS_ROUNDING * (ax.abs() + by.abs() + c.abs()) {
+            (x, y) =
+                fast_step_2d::<FLIP>(rows, i, x, y, epsilon, epsilon_1d, bound, &mut bound_used)?;
+            last_pivot = i;
+        }
+    }
+    for &(a, b, c) in &rows[..=last_pivot] {
+        let b = if FLIP { -b } else { b };
+        let ax = a * x;
+        let by = b * y;
+        // The general solver reports the row when
+        // `residual - epsilon.max(rounding) > 0`. A difference of two floats
+        // is positive exactly when the first is the larger one, and exceeding
+        // the larger of two bounds is exceeding both, so that is
+        // `residual > epsilon && residual > rounding` (`epsilon` is not NaN
+        // here, and a NaN `rounding` comes with a NaN `residual`). The
+        // rounding level is then only needed for a row that fails the first
+        // comparison, which a regular solve never has.
+        let residual = ax + by - c;
+        if residual > epsilon && residual > EPS_ROUNDING * (ax.abs() + by.abs() + c.abs()) {
+            return None;
+        }
+    }
+    // An answer on the box asks for a larger box, but a pass that never read
+    // the box takes the same branches on the same values over any other one
+    // and ends at this point again, however often the box grows: the last
+    // pass would return it. So only a pass that did read the box can change.
+    Some((y, bound_used && lp_2d_saturated(x, y, bound)))
 }
 
 /// Linear programming in 1D line.

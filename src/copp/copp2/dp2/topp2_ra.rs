@@ -17,6 +17,7 @@
 //! 3. Select maximal feasible `a[k]` at each stage to recover the time-optimal profile.
 
 use super::reach_set2::{ReachSet2Options, reach_set2_backward};
+use crate::copp::constraints::Topp2Rows;
 use crate::copp::copp2::formulation::Topp2Problem;
 use crate::copp::{ApproxOrdering, approx_order};
 use crate::diag::{
@@ -25,7 +26,6 @@ use crate::diag::{
 };
 use crate::math::numerical::Lp1dStream;
 use core::f64;
-use itertools::izip;
 
 /// Solve TOPP2 with RA and return the profile $a(s)=\dot{s}^2$.
 ///
@@ -257,6 +257,25 @@ fn recover_forward_intersection(
     Some(certified_lower)
 }
 
+/// Raw one-step range `(a_max, a_min)` of `a[idx_s_prev + 1]` reachable from
+/// `a[idx_s_prev] = a_prev`, or `(NaN, NaN)` when a row is infeasible outright.
+///
+/// Kept out of line: the station loop around it is large, and on its own this
+/// step holds the row cursor and the running interval in registers.
+#[inline(never)]
+fn forward_step_range(
+    rows: &mut Topp2Rows<'_>,
+    idx_s_prev: usize,
+    a_prev: f64,
+    lp_feas_tol: f64,
+) -> (f64, f64) {
+    let mut lp = Lp1dStream::new();
+    rows.visit_acc_topp2::<true>(idx_s_prev, |a, b, c| {
+        lp.push(a, c - b * a_prev, lp_feas_tol);
+    });
+    lp.finish_raw()
+}
+
 /// Core implementation of Reachability Analysis for TOPP2 with layered verbosity logging.
 fn topp2_ra_core(
     problem: &Topp2Problem,
@@ -303,9 +322,10 @@ fn topp2_ra_core(
 
     let mut a_b = Vec::<(f64, f64, f64)>::with_capacity(2 * problem.constraints.acc_rows());
     let mut rows = problem.constraints.topp2_rows();
-    for (k, (a_curr, &a_max_curr_, &a_min_curr_)) in
-        izip!(a.iter_mut(), a_max, a_min).enumerate().skip(1)
-    {
+    // Plain slices and an index: the station loop carries nothing but `k`.
+    let (a_all, a_max, a_min) = (&mut a[..=n], &a_max[..=n], &a_min[..=n]);
+    for k in 1..=n {
+        let (a_max_curr_, a_min_curr_) = (a_max[k], a_min[k]);
         let idx_s = idx_s_start + k;
         if verboser.is_enabled(Verbosity::Trace) {
             crate::verbosity_log!(
@@ -319,11 +339,8 @@ fn topp2_ra_core(
         // Preserve the raw interval.  Any exact inversion is sent through the
         // cold 2D certificate below instead of being folded to an unchecked
         // midpoint by LP-1D's AUTONAN tolerance path.
-        let mut lp = Lp1dStream::new();
-        rows.visit_acc_topp2::<true>(idx_s - 1, |a, b, c| {
-            lp.push(a, c - b * a_prev, options.lp_feas_tol);
-        });
-        let (mut a_max_curr, mut a_min_curr) = lp.finish_raw();
+        let (mut a_max_curr, mut a_min_curr) =
+            forward_step_range(&mut rows, idx_s - 1, a_prev, options.lp_feas_tol);
 
         if verboser.is_enabled(Verbosity::Trace) {
             crate::verbosity_log!(
@@ -467,7 +484,7 @@ fn topp2_ra_core(
         }
 
         a_prev = a_max_curr;
-        *a_curr = a_prev;
+        a_all[k] = a_prev;
 
         if verboser.is_enabled(Verbosity::Trace) {
             crate::verbosity_log!(
@@ -502,6 +519,7 @@ mod tests {
         Path, SplineConfig, add_symmetric_axial_limits_for_test, lissajous_path_for_test,
     };
     use crate::robot::robot_core::Robot;
+    use itertools::izip;
     use nalgebra::DMatrix;
     use std::time::{Duration, Instant};
 

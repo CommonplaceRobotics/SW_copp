@@ -35,7 +35,9 @@
 //!   This guarantees the zero-state neighborhood remains strictly feasible after
 //!   normalization.
 
-use crate::copp::constraints::{AsInputMatrix1D, Constraints, InputMatrix, input_columns};
+use crate::copp::constraints::{
+    AsInputMatrix1D, Constraints, InputColumns, InputMatrix, input_columns,
+};
 use crate::diag::{ConstraintError, CoppError, RobotDynamicsError};
 use crate::path::Path;
 use nalgebra::{Const, DMatrix, Dyn, Matrix, ViewStorage};
@@ -108,6 +110,71 @@ impl UpperBound for &InputMatrix<'_> {
     fn as_matrix(&self) -> InputMatrix<'_> {
         // Already a view; no conversion/allocation needed.
         self.as_view()
+    }
+}
+
+/// One contiguous segment of stored `dq` columns for [`Robot::with_axial_velocity`].
+struct AxialVelSegment<'a, 'b> {
+    /// Column of the bound inputs the segment starts at.
+    col_from: usize,
+    /// Offset of the segment's first `dq` column.
+    dq_from: usize,
+    /// Row count (column stride) of the `dq` matrix.
+    dq_rows: usize,
+    dq: &'a [f64],
+    /// Slice access to `(upper, lower)` when both bounds offer it.
+    columns: Option<(InputColumns<'a>, InputColumns<'a>)>,
+    /// The `(upper, lower)` bounds themselves.
+    bounds: (&'a InputMatrix<'b>, &'a InputMatrix<'b>),
+}
+
+impl AxialVelSegment<'_, '_> {
+    /// Per station, the smallest squared path-speed bound over `rows` axes.
+    ///
+    /// # Safety
+    /// For every `c < amax.len()`, `dq` must hold `rows` entries at
+    /// `dq_from + c * dq_rows` and the bounds an entry at `(row, col_from + c)`
+    /// for every `row < rows`.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    #[inline(always)]
+    unsafe fn reduce(&self, rows: usize, amax: &mut [f64]) {
+        for (c, amax) in amax.iter_mut().enumerate() {
+            let col = self.col_from + c;
+            // SAFETY: guaranteed by the caller.
+            unsafe {
+                let dq_col = self.dq.as_ptr().add(self.dq_from + c * self.dq_rows);
+                let slices = self.columns.map(|(upper, lower)| {
+                    (
+                        upper.col_unchecked(col).as_ptr(),
+                        lower.col_unchecked(col).as_ptr(),
+                    )
+                });
+                let mut smallest = f64::INFINITY;
+                for row in 0..rows {
+                    let dq = *dq_col.add(row);
+                    let candidate = if dq > 0.0 {
+                        let vmax = match slices {
+                            Some((upper, _)) => *upper.add(row),
+                            None => *self.bounds.0.get_unchecked((row, col)),
+                        };
+                        (vmax / dq).powi(2)
+                    } else if dq < 0.0 {
+                        let vmin = match slices {
+                            Some((_, lower)) => *lower.add(row),
+                            None => *self.bounds.1.get_unchecked((row, col)),
+                        };
+                        (vmin / dq).powi(2)
+                    } else {
+                        f64::INFINITY
+                    };
+                    // Column minimum with the reduction order of `Matrix::min`.
+                    if row == 0 || !(smallest <= candidate) {
+                        smallest = candidate;
+                    }
+                }
+                *amax = smallest;
+            }
+        }
     }
 }
 
@@ -475,39 +542,47 @@ impl<M: RobotBasic> Robot<M> {
             let columns_max = input_columns(&axial_velocity_max);
             let columns_min = input_columns(&axial_velocity_min);
             let func = |start_idx: usize, ncols: usize, offset: usize| {
-                for (c, amax) in amax_row[offset..offset + ncols].iter_mut().enumerate() {
-                    let dq_col = &dq[(start_idx + c) * rows_q..][..dim];
-                    let col_max = columns_max.map(|columns| columns.col(offset + c));
-                    let col_min = columns_min.map(|columns| columns.col(offset + c));
-                    let mut smallest = f64::INFINITY;
-                    for (row, &dq) in dq_col.iter().enumerate() {
-                        let candidate = if dq > 0.0 {
-                            let vmax = match col_max {
-                                Some(col) => col[row],
-                                // SAFETY: `row < dim` rows and `offset + c < n` columns.
-                                None => unsafe {
-                                    *axial_velocity_max.get_unchecked((row, offset + c))
-                                },
-                            };
-                            (vmax / dq).powi(2)
-                        } else if dq < 0.0 {
-                            let vmin = match col_min {
-                                Some(col) => col[row],
-                                // SAFETY: as above.
-                                None => unsafe {
-                                    *axial_velocity_min.get_unchecked((row, offset + c))
-                                },
-                            };
-                            (vmin / dq).powi(2)
-                        } else {
-                            f64::INFINITY
-                        };
-                        // Column minimum with the reduction order of `Matrix::min`.
-                        if row == 0 || !(smallest <= candidate) {
-                            smallest = candidate;
-                        }
+                let amax = &mut amax_row[offset..offset + ncols];
+                if ncols == 0 {
+                    return;
+                }
+                // Checked once for the whole segment, so that the sweep can
+                // index the stored `dq` columns without bounds checks.
+                assert!((start_idx + ncols - 1) * rows_q + dim <= dq.len());
+                let columns = match (columns_max, columns_min) {
+                    (Some(upper), Some(lower))
+                        if upper.holds_columns(dim, offset + ncols)
+                            && lower.holds_columns(dim, offset + ncols) =>
+                    {
+                        Some((upper, lower))
                     }
-                    *amax = smallest;
+                    _ => None,
+                };
+                let segment = AxialVelSegment {
+                    col_from: offset,
+                    dq_from: start_idx * rows_q,
+                    dq_rows: rows_q,
+                    dq,
+                    columns,
+                    bounds: (&axial_velocity_max, &axial_velocity_min),
+                };
+                // SAFETY: the last `dq` column of the segment was checked
+                // above; `columns` is only `Some` when both bounds hold
+                // `offset + ncols` columns of `dim` rows, and the bounds have
+                // the shape `dim x n` with `offset + ncols <= n`.
+                unsafe {
+                    // Passing the row count as a literal for the common small
+                    // dimensions lets the row loop unroll.
+                    match dim {
+                        1 => segment.reduce(1, amax),
+                        2 => segment.reduce(2, amax),
+                        3 => segment.reduce(3, amax),
+                        4 => segment.reduce(4, amax),
+                        5 => segment.reduce(5, amax),
+                        6 => segment.reduce(6, amax),
+                        7 => segment.reduce(7, amax),
+                        _ => segment.reduce(dim, amax),
+                    }
                 }
             };
             let ncols_mat = self.constraints.capacity();
