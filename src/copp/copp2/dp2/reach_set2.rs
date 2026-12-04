@@ -24,7 +24,8 @@ use crate::diag::{
     check_abs_rel_tol, check_strictly_positive, format_duration_human,
 };
 use crate::math::numerical::{
-    EPS_ZERO, LP_BOUND, Lp2dWarmStart, LpToleranceOptions, lp_1d, lp_2d_incre_max_y, normalize_lp2d,
+    EPS_ZERO, LP_BOUND, Lp1dStream, Lp2dWarmStart, LpToleranceOptions, lp_1d, lp_2d_incre_max_y,
+    lp_2d_max_y_warm_fast, normalize_lp2d, normalize_lp2d_row,
 };
 use core::f64;
 
@@ -124,7 +125,8 @@ fn reach_set2_core<const BIDIRECTION: bool>(
     }
 
     let (idx_s_start, idx_s_final) = problem.idx_s_interval;
-    let a_max_0 = problem.constraints.amax_unchecked(problem.idx_s_interval.0);
+    let mut rows = problem.constraints.topp2_rows();
+    let a_max_0 = rows.amax(problem.idx_s_interval.0);
     if matches!(
         approx_order(
             problem.a_boundary.0,
@@ -151,7 +153,7 @@ fn reach_set2_core<const BIDIRECTION: bool>(
         }
         return Err(err);
     }
-    let a_max_f = problem.constraints.amax_unchecked(problem.idx_s_interval.1);
+    let a_max_f = rows.amax(problem.idx_s_interval.1);
     if matches!(
         approx_order(
             problem.a_boundary.1,
@@ -208,14 +210,11 @@ fn reach_set2_core<const BIDIRECTION: bool>(
             );
         }
 
-        a_b.clear();
-        a_b.push((1.0, 0.0, a_max_next));
-        a_b.push((-1.0, 0.0, -a_min_next));
-        a_b.push((0.0, 1.0, problem.constraints.amax_unchecked(idx_s)));
-        problem.constraints.fill_acc_topp2::<true>(&mut a_b, idx_s);
-        // a_b.0 * a[k+1] + a_b.1 * a[k] <= a_b.2
-        normalize_lp2d(&mut a_b);
-
+        // Rows of this step, as `r.0 * a[k+1] + r.1 * a[k] <= r.2` with unit
+        // normals: `a[k+1] <= a_max_next`, `-a[k+1] <= -a_min_next`,
+        // `a[k] <= amax[k]`, then the second-order rows. They are produced
+        // once and every 1D reduction over them is taken in that same pass.
+        let amax_k = rows.amax(idx_s);
         let a_next_mid = 0.5 * (a_max_next + a_min_next);
         let (a_max_curr, a_min_curr) = match approx_order(
             a_max_next,
@@ -230,14 +229,14 @@ fn reach_set2_core<const BIDIRECTION: bool>(
                         "\t\ta[k+1] = {a_next_mid}"
                     );
                 }
-                lp_1d::<true>(
-                    a_b.iter().skip(2).map(|&coeffs| {
-                        // coeffs.0 * a_next  + coeffs.1* a_curr <= coeffs.2
-                        // coeffs.1 * a_curr <= coeffs.2 - coeffs.0 * a_next
-                        (coeffs.1, coeffs.2 - coeffs.0 * a_next_mid)
-                    }),
-                    &LpToleranceOptions::with_feas_tol(options.lp_feas_tol),
-                )
+                // r.1 * a[k] <= r.2 - r.0 * a[k+1]
+                let mut lp = Lp1dStream::new();
+                lp.push(1.0, amax_k - 0.0 * a_next_mid, options.lp_feas_tol);
+                rows.visit_acc_topp2::<true>(idx_s, |a, b, c| {
+                    let r = normalize_lp2d_row((a, b, c));
+                    lp.push(r.1, r.2 - r.0 * a_next_mid, options.lp_feas_tol);
+                });
+                lp.finish_autonan(options.lp_feas_tol)
             }
             ApproxOrdering::Greater => {
                 if verboser.is_enabled(Verbosity::Trace) {
@@ -246,15 +245,29 @@ fn reach_set2_core<const BIDIRECTION: bool>(
                         "\t\t{a_min_next} <= a[k+1] <= {a_max_next}"
                     );
                 }
-                // Check whether the forward pass of `amin_curr` can be skipped
-                let (a_test_max, a_test_min) = lp_1d::<true>(
-                    a_b.iter().skip(2).map(|&coeffs| {
-                        // coeffs.0 * a_next  + coeffs.1* a_curr <= coeffs.2
-                        // coeffs.0 * a_next <= coeffs.2 - coeffs.1 * a_curr
-                        (coeffs.0, coeffs.2 - coeffs.1 * *a_min_k)
-                    }),
-                    &LpToleranceOptions::with_feas_tol(options.lp_feas_tol),
-                );
+                // Alongside the rows:
+                // - the test whether the solve for `a_min[k]` can be skipped,
+                //   r.0 * a[k+1] <= r.2 - r.1 * a_min[k];
+                // - an upper bound of `a[k]` over the `a[k+1]` box, from every
+                //   row with a positive `a[k]` coefficient. The incremental LP
+                //   only moves its start point down along `a[k]`, so it has to
+                //   start at or above the true maximum.
+                let a_min_seed = *a_min_k;
+                let a_next_abs = a_max_next.abs().max((-a_min_next).abs());
+                let mut skip_test = Lp1dStream::new();
+                skip_test.push(0.0, amax_k - 1.0 * a_min_seed, options.lp_feas_tol);
+                let mut a_curr_upper = f64::INFINITY.min((amax_k + 0.0 * a_next_abs) / 1.0);
+                a_b.clear();
+                a_b.push((1.0, 0.0, a_max_next));
+                a_b.push((-1.0, 0.0, -a_min_next));
+                a_b.push((0.0, 1.0, amax_k));
+                rows.fill_acc_topp2_normalized::<true>(&mut a_b, idx_s, |(a, b, c)| {
+                    skip_test.push(a, c - b * a_min_seed, options.lp_feas_tol);
+                    if b > EPS_ZERO {
+                        a_curr_upper = a_curr_upper.min((c + a.abs() * a_next_abs) / b);
+                    }
+                });
+                let (a_test_max, a_test_min) = skip_test.finish_autonan(options.lp_feas_tol);
                 let flag_need_min = a_test_max.is_nan()
                     || a_test_min.is_nan()
                     || a_test_max < a_min_next
@@ -266,16 +279,22 @@ fn reach_set2_core<const BIDIRECTION: bool>(
                     );
                 }
                 if flag_need_min {
-                    backward_bound_a_next::<true, true>(&mut a_b, a_next_mid, options.lp_feas_tol)
+                    backward_bound_from_upper::<true, true>(
+                        &mut a_b,
+                        a_next_mid,
+                        a_curr_upper,
+                        options.lp_feas_tol,
+                    )
                 } else {
                     (
-                        backward_bound_a_next::<true, false>(
+                        backward_bound_from_upper::<true, false>(
                             &mut a_b,
                             a_next_mid,
+                            a_curr_upper,
                             options.lp_feas_tol,
                         )
                         .0,
-                        *a_min_k,
+                        a_min_seed,
                     )
                 }
             }
@@ -322,7 +341,7 @@ fn reach_set2_core<const BIDIRECTION: bool>(
             );
         }
 
-        *a_max_k = a_max_curr.min(problem.constraints.amax_unchecked(idx_s));
+        *a_max_k = a_max_curr.min(rows.amax(idx_s));
         *a_min_k = a_min_curr.max(0.0);
 
         if verboser.is_enabled(Verbosity::Trace) {
@@ -409,12 +428,11 @@ fn reach_set2_core<const BIDIRECTION: bool>(
             a_b.clear();
             a_b.push((1.0, 0.0, a_max_prev));
             a_b.push((-1.0, 0.0, -a_min_prev));
-            a_b.push((0.0, 1.0, problem.constraints.amax_unchecked(idx_s)));
-            problem
-                .constraints
-                .fill_acc_topp2::<false>(&mut a_b, idx_s_start + k - 1);
+            a_b.push((0.0, 1.0, rows.amax(idx_s)));
+            rows.fill_acc_topp2::<false>(&mut a_b, idx_s_start + k - 1);
             // a_b.0 * a[k-1] + a_b.1 * a[k] <= a_b.2
-            normalize_lp2d(&mut a_b);
+            // The three leading rows are unit rows already.
+            normalize_lp2d(&mut a_b[3..]);
 
             let a_prev_mid = 0.5 * (a_max_prev + a_min_prev);
             let (a_max_curr, a_min_curr) = match approx_order(
@@ -630,6 +648,18 @@ fn backward_bound_a_next<const MAX: bool, const MIN: bool>(
         .filter(|&&(_, b, _)| b > EPS_ZERO)
         .map(|&(a, b, c)| (c + a.abs() * a_next_abs) / b)
         .fold(f64::INFINITY, f64::min);
+    backward_bound_from_upper::<MAX, MIN>(a_b, a_next_mid, a_curr_upper, lp_fea_tol)
+}
+
+/// [`backward_bound_a_next`] with the upper bound `a_curr_upper` of `a[k]` over
+/// the `a[k+1]` box already known.
+#[inline]
+fn backward_bound_from_upper<const MAX: bool, const MIN: bool>(
+    a_b: &mut [(f64, f64, f64)],
+    a_next_mid: f64,
+    a_curr_upper: f64,
+    lp_fea_tol: f64,
+) -> (f64, f64) {
     let warm_start = Lp2dWarmStart {
         x0: (
             a_next_mid,
@@ -642,27 +672,41 @@ fn backward_bound_a_next<const MAX: bool, const MIN: bool>(
         skip: 3,
     };
 
+    // Both solves try the regular-path kernel first; it declines whenever the
+    // general solver would do anything beyond plain pivots.
     let a_curr_max = if MAX {
-        let (_, a_curr_max) = lp_2d_incre_max_y::<_, false>(
-            a_b,
-            &warm_start,
-            &LpToleranceOptions::with_feas_tol(lp_fea_tol),
-        );
-        a_curr_max
+        match lp_2d_max_y_warm_fast::<false>(a_b, warm_start.x0, lp_fea_tol) {
+            Some(a_curr_max) => a_curr_max,
+            None => {
+                lp_2d_incre_max_y::<_, false>(
+                    a_b,
+                    &warm_start,
+                    &LpToleranceOptions::with_feas_tol(lp_fea_tol),
+                )
+                .1
+            }
+        }
     } else {
         f64::INFINITY
     };
 
     let a_curr_min = if MIN {
-        // Better than transform the sign inside the LP kernel itself.
-        a_b.iter_mut().for_each(|(_, b, _)| {
-            *b = -*b;
-        });
-        let (_, a_curr_min_neg) = lp_2d_incre_max_y::<_, false>(
-            a_b,
-            &warm_start,
-            &LpToleranceOptions::with_feas_tol(lp_fea_tol),
-        );
+        let a_curr_min_neg =
+            match lp_2d_max_y_warm_fast::<true>(a_b, warm_start.x0, lp_fea_tol) {
+                Some(a_curr_min_neg) => a_curr_min_neg,
+                None => {
+                    // Better than transform the sign inside the LP kernel itself.
+                    a_b.iter_mut().for_each(|(_, b, _)| {
+                        *b = -*b;
+                    });
+                    lp_2d_incre_max_y::<_, false>(
+                        a_b,
+                        &warm_start,
+                        &LpToleranceOptions::with_feas_tol(lp_fea_tol),
+                    )
+                    .1
+                }
+            };
         -(a_curr_min_neg.min(0.0))
     } else {
         0.0

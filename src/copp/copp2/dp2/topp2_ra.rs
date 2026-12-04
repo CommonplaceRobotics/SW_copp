@@ -23,7 +23,7 @@ use crate::diag::{
     CoppError, DebugVerboser, SilentVerboser, SummaryVerboser, TraceVerboser, Verboser, Verbosity,
     format_duration_human,
 };
-use crate::math::numerical::{LpToleranceOptions, lp_1d};
+use crate::math::numerical::Lp1dStream;
 use core::f64;
 use itertools::izip;
 
@@ -302,6 +302,7 @@ fn topp2_ra_core(
     *a.first_mut().unwrap() = a_prev;
 
     let mut a_b = Vec::<(f64, f64, f64)>::with_capacity(2 * problem.constraints.acc_rows());
+    let mut rows = problem.constraints.topp2_rows();
     for (k, (a_curr, &a_max_curr_, &a_min_curr_)) in
         izip!(a.iter_mut(), a_max, a_min).enumerate().skip(1)
     {
@@ -313,22 +314,16 @@ fn topp2_ra_core(
             );
         }
 
-        a_b.clear();
-        problem
-            .constraints
-            .fill_acc_topp2::<true>(&mut a_b, idx_s - 1);
-        // a_b.0 * a[k] + a_b.1 * a[k-1] <= a_b.2
+        // Rows `r.0 * a[k] + r.1 * a[k-1] <= r.2`, reduced on the fly to
+        // `r.0 * a[k] <= r.2 - r.1 * a[k-1]`.
         // Preserve the raw interval.  Any exact inversion is sent through the
         // cold 2D certificate below instead of being folded to an unchecked
         // midpoint by LP-1D's AUTONAN tolerance path.
-        let (mut a_max_curr, mut a_min_curr) = lp_1d::<false>(
-            a_b.iter().map(|&coeffs| {
-                // coeffs.0 * a_curr  + coeffs.1* a_prev <= coeffs.2
-                // coeffs.0 * a_curr <= coeffs.2 - coeffs.1 * a_prev
-                (coeffs.0, coeffs.2 - coeffs.1 * a_prev)
-            }),
-            &LpToleranceOptions::with_feas_tol(options.lp_feas_tol),
-        );
+        let mut lp = Lp1dStream::new();
+        rows.visit_acc_topp2::<true>(idx_s - 1, |a, b, c| {
+            lp.push(a, c - b * a_prev, options.lp_feas_tol);
+        });
+        let (mut a_max_curr, mut a_min_curr) = lp.finish_raw();
 
         if verboser.is_enabled(Verbosity::Trace) {
             crate::verbosity_log!(
@@ -355,13 +350,16 @@ fn topp2_ra_core(
 
         if forward_lp_failed || a_max_curr < a_min_curr {
             let recovered = if a_max_curr_.is_finite() && a_min_curr_.is_finite() {
+                // Only this cold path needs the rows themselves.
+                a_b.clear();
+                rows.fill_acc_topp2::<true>(&mut a_b, idx_s - 1);
                 recover_forward_intersection(
                     &a_b,
                     a_prev,
                     (a_min[k - 1], a_max[k - 1]),
                     (a_min_curr_, a_max_curr_),
-                    problem.constraints.amax_unchecked(idx_s - 1),
-                    problem.constraints.amax_unchecked(idx_s),
+                    rows.amax(idx_s - 1),
+                    rows.amax(idx_s),
                     options,
                 )
             } else {
@@ -495,6 +493,7 @@ mod tests {
     use super::*;
     use crate::copp::InterpolationMode;
     use crate::copp::constraints::Constraints;
+    use crate::math::numerical::{LpToleranceOptions, lp_1d};
     use crate::copp::copp2::stable::basic::{
         Topp2ProblemBuilder, a_to_b_topp2, s_to_t_topp2, t_to_s_topp2,
     };
@@ -707,7 +706,9 @@ mod tests {
                                 .unwrap();
                                 let reach = reach_set2_backward(&problem, &options).unwrap();
                                 let mut actual_rows = Vec::new();
-                                constraints.fill_acc_topp2::<true>(&mut actual_rows, 0);
+                                constraints
+                                    .topp2_rows()
+                                    .fill_acc_topp2::<true>(&mut actual_rows, 0);
                                 let lp_tol = LpToleranceOptions::with_feas_tol(epsilon);
                                 let reduced_rows =
                                     || actual_rows.iter().map(|&(c, d, rhs)| (c, rhs - d * a_prev));

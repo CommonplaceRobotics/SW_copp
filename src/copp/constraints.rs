@@ -51,6 +51,7 @@
 
 use crate::copp::copp2::stable::basic::a_to_b_topp2;
 use crate::diag::{ConstraintError, CoppError};
+use crate::math::numerical::normalize_lp2d_row;
 use crate::path::Path;
 use core::f64;
 use itertools::{Itertools, izip};
@@ -917,48 +918,6 @@ impl Constraints {
         Self::circular_process(ncols_mat, start_idx, data.ncols(), func);
     }
 
-    /// Append `rows` new rows per station below the existing rows of a circular matrix.
-    ///
-    /// This is [`Self::concat_from_matrix_to_cirmatrix`] with the source given as a
-    /// callback instead of a matrix view, so rows can be produced straight from
-    /// other buffers without an intermediate copy. `write(col, dest)` receives
-    /// the logical column offset inside the appended interval and the `rows`
-    /// destination entries of that station.
-    fn concat_rows_to_cirmatrix(
-        mat: &mut DMatrix<f64>,
-        valid_rows: &ValidRows,
-        (rows, ncols_new): (usize, usize),
-        start_idx: usize,
-        start_idx_s: usize,
-        mut write: impl FnMut(usize, &mut [f64]),
-    ) {
-        if ncols_new == 0 || rows == 0 {
-            return;
-        }
-        let ncols_mat = mat.ncols();
-        for (&idx_s_right, &(idx_s_left, num_valid_rows)) in
-            valid_rows.range((Excluded(start_idx_s), Included(start_idx_s + ncols_new)))
-        {
-            let idx_left = idx_s_left - start_idx_s;
-            let idx_right = idx_s_right - start_idx_s;
-            if mat.nrows() < num_valid_rows {
-                mat.resize_vertically_mut(num_valid_rows, 0.0);
-            }
-            let rows_mat = mat.nrows();
-            let row_from = num_valid_rows - rows;
-            let dst = mat.as_mut_slice();
-            let func = |start_idx_: usize, ncols: usize, offset: usize| {
-                for c in 0..ncols {
-                    write(
-                        idx_left + offset + c,
-                        &mut dst[(start_idx_ + c) * rows_mat + row_from..][..rows],
-                    );
-                }
-            };
-            Self::circular_process(ncols_mat, start_idx + idx_left, idx_right - idx_left, func);
-        }
-    }
-
     /// Append the axial acceleration rows `ddq * a + dq * b <= acc_max` and
     /// `-ddq * a - dq * b <= -acc_min` over `[idx_s, idx_s + ncols)`.
     ///
@@ -990,7 +949,9 @@ impl Constraints {
                 physical
             }) * rows_q
         };
-        for (bound, is_negative) in [(acc_max_new, false), (acc_min_new, true)] {
+        // Row bookkeeping first, exactly as two successive appends of `dim`
+        // rows would leave it; the data is then written in a single sweep.
+        for _ in 0..2 {
             Self::update_valid_rows(
                 &mut self.valid_rows_acc,
                 idx_s,
@@ -998,41 +959,82 @@ impl Constraints {
                 dim,
                 ModeUpdateValidRows::AddValues,
             );
-            let sign = if is_negative { -1.0 } else { 1.0 };
-            for (mat, source) in [(&mut self.acc_a, ddq), (&mut self.acc_b, dq)] {
-                Self::concat_rows_to_cirmatrix(
-                    mat,
-                    &self.valid_rows_acc,
-                    (dim, ncols),
-                    start_idx,
-                    idx_s,
-                    |col, dest| {
-                        let src = &source[derivative_col(col)..][..dim];
-                        if is_negative {
-                            for (d, &v) in dest.iter_mut().zip(src) {
-                                *d = v * sign;
-                            }
-                        } else {
-                            dest.copy_from_slice(src);
-                        }
-                    },
-                );
-            }
-            Self::concat_rows_to_cirmatrix(
-                &mut self.acc_max,
-                &self.valid_rows_acc,
-                (dim, ncols),
-                start_idx,
-                idx_s,
-                |col, dest| {
-                    for (row, d) in dest.iter_mut().enumerate() {
-                        // SAFETY: `row < dim == bound.nrows()` and `col < ncols == bound.ncols()`.
-                        let v = unsafe { *bound.get_unchecked((row, col)) };
-                        *d = if is_negative { v * sign } else { v };
-                    }
-                },
-            );
             Self::merge_valid_rows(&mut self.valid_rows_acc, idx_s, idx_s + ncols);
+        }
+        // Leaves overlapping the interval; merging may have joined the outer
+        // ones with equal neighbours, so they are clipped to the interval.
+        let idx_s_end = idx_s + ncols;
+        fn leaves(
+            valid_rows: &ValidRows,
+            idx_s: usize,
+            idx_s_end: usize,
+        ) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+            valid_rows
+                .range((Excluded(idx_s), Unbounded))
+                .take_while(move |&(_, &(left, _))| left < idx_s_end)
+                .map(move |(&right, &(left, rows))| (left.max(idx_s), right.min(idx_s_end), rows))
+        }
+        let rows_needed = leaves(&self.valid_rows_acc, idx_s, idx_s_end)
+            .map(|(_, _, rows)| rows)
+            .max()
+            .unwrap_or(0);
+        for mat in [&mut self.acc_a, &mut self.acc_b, &mut self.acc_max] {
+            if mat.nrows() < rows_needed {
+                mat.resize_vertically_mut(rows_needed, 0.0);
+            }
+        }
+        let rows_mat = self.acc_a.nrows();
+        let ncols_mat = self.acc_a.ncols();
+        let acc_a = self.acc_a.as_mut_slice();
+        let acc_b = self.acc_b.as_mut_slice();
+        let acc_max = self.acc_max.as_mut_slice();
+        let bounds = (
+            contiguous_slice(acc_max_new),
+            contiguous_slice(acc_min_new),
+        );
+        for (idx_s_left, idx_s_right, num_valid_rows) in leaves(&self.valid_rows_acc, idx_s, idx_s_end) {
+            let idx_left = idx_s_left - idx_s;
+            let idx_right = idx_s_right - idx_s;
+            // The upper-bound rows sit directly above the lower-bound rows.
+            let row_from = num_valid_rows - 2 * dim;
+            let func = |start_idx_: usize, ncols_part: usize, offset: usize| {
+                for c in 0..ncols_part {
+                    let col = idx_left + offset + c;
+                    let src = derivative_col(col);
+                    let dst = (start_idx_ + c) * rows_mat + row_from;
+                    let ddq = &ddq[src..src + dim];
+                    let dq = &dq[src..src + dim];
+                    let (a_pos, a_neg) = acc_a[dst..dst + 2 * dim].split_at_mut(dim);
+                    let (b_pos, b_neg) = acc_b[dst..dst + 2 * dim].split_at_mut(dim);
+                    let (max_pos, max_neg) = acc_max[dst..dst + 2 * dim].split_at_mut(dim);
+                    for row in 0..dim {
+                        a_pos[row] = ddq[row];
+                        a_neg[row] = ddq[row] * -1.0;
+                        b_pos[row] = dq[row];
+                        b_neg[row] = dq[row] * -1.0;
+                    }
+                    match bounds {
+                        (Some(upper), Some(lower)) => {
+                            let upper = &upper[col * dim..(col + 1) * dim];
+                            let lower = &lower[col * dim..(col + 1) * dim];
+                            for row in 0..dim {
+                                max_pos[row] = upper[row];
+                                max_neg[row] = lower[row] * -1.0;
+                            }
+                        }
+                        _ => {
+                            for row in 0..dim {
+                                // SAFETY: `row < dim` and `col < ncols`, the shape of both bounds.
+                                unsafe {
+                                    max_pos[row] = *acc_max_new.get_unchecked((row, col));
+                                    max_neg[row] = *acc_min_new.get_unchecked((row, col)) * -1.0;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            Self::circular_process(ncols_mat, start_idx + idx_left, idx_right - idx_left, func);
         }
     }
 
@@ -2847,69 +2849,185 @@ impl Constraints {
 
         Ok(alpha)
     }
+}
 
-    /// Expand second-order TOPP2 constraints at edge `idx_s -> idx_s+1` into linear form.
+/// Read-only cursor over the first- and second-order rows used by the TOPP2
+/// reachability sweeps.
+///
+/// The sweeps visit stations consecutively. The cursor therefore borrows the
+/// backing buffers once as plain slices and remembers the row-validity leaf of
+/// the station it visited last, instead of searching the validity map and
+/// building matrix views for every station.
+pub(crate) struct Topp2Rows<'a> {
+    s: &'a [f64],
+    amax: &'a [f64],
+    amax_rows: usize,
+    acc_a: &'a [f64],
+    acc_b: &'a [f64],
+    acc_max: &'a [f64],
+    acc_rows: usize,
+    valid_rows_acc: &'a ValidRows,
+    capacity_col: usize,
+    head_col: usize,
+    idx_s: usize,
+    /// Cached validity leaf: stations in `[leaf.0, leaf.1)` have `leaf.2` rows.
+    leaf: (usize, usize, usize),
+}
+
+impl<'a> Topp2Rows<'a> {
+    /// Physical column of global station id `idx_s`.
+    #[inline(always)]
+    fn col(&self, idx_s: usize) -> usize {
+        let col = self.head_col + (idx_s - self.idx_s);
+        if col >= self.capacity_col {
+            col - self.capacity_col
+        } else {
+            col
+        }
+    }
+
+    /// First-order bound `amax[idx_s]`; same value as [`Constraints::amax_unchecked`].
+    #[inline(always)]
+    pub(crate) fn amax(&self, idx_s: usize) -> f64 {
+        self.amax[self.col(idx_s) * self.amax_rows]
+    }
+
+    /// Number of valid second-order rows at `idx_s`.
+    #[inline(always)]
+    fn rows_at(&mut self, idx_s: usize) -> usize {
+        if idx_s < self.leaf.0 || idx_s >= self.leaf.1 {
+            self.leaf = match self
+                .valid_rows_acc
+                .range((Excluded(idx_s), Unbounded))
+                .next()
+            {
+                Some((&right, &(left, rows))) => (left, right, rows),
+                None => (0, 0, 0),
+            };
+        }
+        self.leaf.2
+    }
+
+    /// Visit the second-order TOPP2 rows of edge `idx_s -> idx_s+1` in linear form.
     ///
-    /// # Output format
-    /// Push tuples `(coef_left, coef_right, rhs)` into `a_b`.
+    /// Rows are passed as `(coef_left, coef_right, rhs)`:
     /// - `REV = false`: `coef_left * a[idx_s] + coef_right * a[idx_s+1] <= rhs`
     /// - `REV = true`:  `coef_left * a[idx_s+1] + coef_right * a[idx_s] <= rhs`
     ///
-    /// The function appends rows and does not clear `a_b`.
+    /// The rows of station `idx_s` come first, then those of `idx_s + 1`; rows
+    /// with a non-finite bound are skipped. Returns an upper bound on the
+    /// number of rows visited.
+    #[inline(always)]
+    fn for_each_acc_topp2<const REV: bool>(
+        &mut self,
+        idx_s: usize,
+        mut reserve: impl FnMut(usize),
+        mut visit: impl FnMut(f64, f64, f64),
+    ) {
+        let col_curr = self.col(idx_s);
+        let col_next = self.col(idx_s + 1);
+        let ds_double_down = 0.5 / (self.s[col_next] - self.s[col_curr]);
+        let rows_curr = self.rows_at(idx_s);
+        let rows_next = self.rows_at(idx_s + 1);
+        reserve(rows_curr + rows_next);
+        let from = col_curr * self.acc_rows;
+        for ((&acc_a, &acc_b), &acc_max) in self.acc_a[from..from + rows_curr]
+            .iter()
+            .zip(&self.acc_b[from..from + rows_curr])
+            .zip(&self.acc_max[from..from + rows_curr])
+        {
+            // acc_a * a_curr + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
+            if acc_max.is_finite() {
+                let acc_b_scaled = acc_b * ds_double_down;
+                if REV {
+                    visit(acc_b_scaled, acc_a - acc_b_scaled, acc_max)
+                } else {
+                    visit(acc_a - acc_b_scaled, acc_b_scaled, acc_max)
+                }
+            }
+        }
+        let from = col_next * self.acc_rows;
+        for ((&acc_a, &acc_b), &acc_max) in self.acc_a[from..from + rows_next]
+            .iter()
+            .zip(&self.acc_b[from..from + rows_next])
+            .zip(&self.acc_max[from..from + rows_next])
+        {
+            // acc_a * a_next + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
+            if acc_max.is_finite() {
+                let acc_b_scaled = acc_b * ds_double_down;
+                if REV {
+                    visit(acc_a + acc_b_scaled, -acc_b_scaled, acc_max)
+                } else {
+                    visit(-acc_b_scaled, acc_a + acc_b_scaled, acc_max)
+                }
+            }
+        }
+    }
+
+    /// Pass the rows of edge `idx_s -> idx_s+1` to `visit` without storing them.
+    #[inline(always)]
+    pub(crate) fn visit_acc_topp2<const REV: bool>(
+        &mut self,
+        idx_s: usize,
+        visit: impl FnMut(f64, f64, f64),
+    ) {
+        self.for_each_acc_topp2::<REV>(idx_s, |_| {}, visit);
+    }
+
+    /// Append the rows of edge `idx_s -> idx_s+1` to `a_b`.
+    #[inline(always)]
     pub(crate) fn fill_acc_topp2<const REV: bool>(
-        &self,
+        &mut self,
         a_b: &mut Vec<(f64, f64, f64)>,
         idx_s: usize,
     ) {
-        let ds_double_down = 0.5 / (self.s_unchecked(idx_s + 1) - self.s_unchecked(idx_s));
-        let (acc_a_curr, acc_b_curr, acc_max_curr) = self.acc_constraints_unchecked(idx_s);
-        let (acc_a_next, acc_b_next, acc_max_next) = self.acc_constraints_unchecked(idx_s + 1);
-        if REV {
-            for (&acc_a, &acc_b, &acc_max) in
-                izip!(acc_a_curr.iter(), acc_b_curr.iter(), acc_max_curr.iter())
-            {
-                // acc_a * a_curr + acc_b * b_curr <= acc_max
-                // acc_a * a_curr + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
-                // acc_b * ds_double_down * a_next + (acc_a - acc_b * ds_double_down) * a_curr <= acc_max
-                if acc_max.is_finite() {
-                    let acc_b_scaled = acc_b * ds_double_down;
-                    a_b.push((acc_b_scaled, acc_a - acc_b_scaled, acc_max));
-                }
-            }
-            for (&acc_a, &acc_b, &acc_max) in
-                izip!(acc_a_next.iter(), acc_b_next.iter(), acc_max_next.iter())
-            {
-                // acc_a * a_next + acc_b * b_curr <= acc_max
-                // acc_a * a_next + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
-                // (acc_a +acc_b * ds_double_down) * a_next - acc_b * ds_double_down *a_curr <= acc_max
-                if acc_max.is_finite() {
-                    let acc_b_scaled = acc_b * ds_double_down;
-                    a_b.push((acc_a + acc_b_scaled, -acc_b_scaled, acc_max));
-                }
-            }
-        } else {
-            for (&acc_a, &acc_b, &acc_max) in
-                izip!(acc_a_curr.iter(), acc_b_curr.iter(), acc_max_curr.iter())
-            {
-                // acc_a * a_curr + acc_b * b_curr <= acc_max
-                // acc_a * a_curr + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
-                // acc_b * ds_double_down * a_next + (acc_a - acc_b * ds_double_down) * a_curr <= acc_max
-                if acc_max.is_finite() {
-                    let acc_b_scaled = acc_b * ds_double_down;
-                    a_b.push((acc_a - acc_b_scaled, acc_b_scaled, acc_max));
-                }
-            }
-            for (&acc_a, &acc_b, &acc_max) in
-                izip!(acc_a_next.iter(), acc_b_next.iter(), acc_max_next.iter())
-            {
-                // acc_a * a_next + acc_b * b_curr <= acc_max
-                // acc_a * a_next + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
-                // (acc_a +acc_b * ds_double_down) * a_next - acc_b * ds_double_down *a_curr <= acc_max
-                if acc_max.is_finite() {
-                    let acc_b_scaled = acc_b * ds_double_down;
-                    a_b.push((-acc_b_scaled, acc_a + acc_b_scaled, acc_max));
-                }
-            }
+        let a_b = std::cell::RefCell::new(a_b);
+        self.for_each_acc_topp2::<REV>(
+            idx_s,
+            |n| a_b.borrow_mut().reserve(n),
+            |a, b, c| a_b.borrow_mut().push((a, b, c)),
+        );
+    }
+
+    /// Append the unit-normalized rows of edge `idx_s -> idx_s+1` to `a_b` and
+    /// pass each of them to `visit` as it is produced.
+    #[inline(always)]
+    pub(crate) fn fill_acc_topp2_normalized<const REV: bool>(
+        &mut self,
+        a_b: &mut Vec<(f64, f64, f64)>,
+        idx_s: usize,
+        mut visit: impl FnMut((f64, f64, f64)),
+    ) {
+        let a_b = std::cell::RefCell::new(a_b);
+        self.for_each_acc_topp2::<REV>(
+            idx_s,
+            |n| a_b.borrow_mut().reserve(n),
+            |a, b, c| {
+                let row = normalize_lp2d_row((a, b, c));
+                a_b.borrow_mut().push(row);
+                visit(row);
+            },
+        );
+    }
+}
+
+impl Constraints {
+    /// Borrow the TOPP2 row data for a sequential sweep; see [`Topp2Rows`].
+    #[inline]
+    pub(crate) fn topp2_rows(&self) -> Topp2Rows<'_> {
+        Topp2Rows {
+            s: self.s.as_slice(),
+            amax: self.amax.as_slice(),
+            amax_rows: self.amax.nrows(),
+            acc_a: self.acc_a.as_slice(),
+            acc_b: self.acc_b.as_slice(),
+            acc_max: self.acc_max.as_slice(),
+            acc_rows: self.acc_a.nrows(),
+            valid_rows_acc: &self.valid_rows_acc,
+            capacity_col: self.capacity_col,
+            head_col: self.head_col,
+            idx_s: self.idx_s,
+            leaf: (0, 0, 0),
         }
     }
 }
