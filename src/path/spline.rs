@@ -302,6 +302,46 @@ impl SplinePath {
     pub fn eval_at<const ORDER: u8>(
         &self,
         s: f64,
+        dim: usize,
+        q_col: &mut [f64],
+        dq_col: &mut [f64],
+        ddq_col: &mut [f64],
+        dddq_col: &mut [f64],
+    ) {
+        // The Horner chains are written with `mul_add`. Without FMA in the
+        // compile-time target every one of them is a call into libm; dispatching
+        // once per sample to a copy built with the hardware instruction yields
+        // the same correctly rounded values without those calls.
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: the `fma` feature was just detected on the running CPU.
+            return unsafe {
+                self.eval_at_fma::<ORDER>(s, dim, q_col, dq_col, ddq_col, dddq_col)
+            };
+        }
+        self.eval_at_impl::<ORDER>(s, dim, q_col, dq_col, ddq_col, dddq_col)
+    }
+
+    /// [`Self::eval_at_impl`] compiled with hardware fused multiply-add.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "fma")]
+    unsafe fn eval_at_fma<const ORDER: u8>(
+        &self,
+        s: f64,
+        dim: usize,
+        q_col: &mut [f64],
+        dq_col: &mut [f64],
+        ddq_col: &mut [f64],
+        dddq_col: &mut [f64],
+    ) {
+        self.eval_at_impl::<ORDER>(s, dim, q_col, dq_col, ddq_col, dddq_col)
+    }
+
+    /// Portable body of [`Self::eval_at`].
+    #[inline(always)]
+    fn eval_at_impl<const ORDER: u8>(
+        &self,
+        s: f64,
         _dim: usize,
         q_col: &mut [f64],
         dq_col: &mut [f64],
@@ -648,6 +688,9 @@ impl BlockMatrices {
 
 // --- Main solver -------------------------------------------------------------
 
+/// Fewest spline coefficients (over all dimensions) solved on the thread pool.
+const PARALLEL_MIN_COEFFS: usize = 1 << 16;
+
 /// Unified O(N) block-Thomas spline solver for any odd order `p = 2m+1`.
 ///
 /// `start_bd` and `end_bd` are flat `dim x m` arrays (row-major) containing
@@ -670,20 +713,31 @@ fn solve_general_thomas(
     let mut coeffs = vec![0.0f64; dim * chunk_len];
     let waypoints = &waypoints;
 
-    coeffs.par_chunks_mut(chunk_len).enumerate().try_for_each(
-        |(d, chunk)| -> Result<(), PathError> {
-            // Boundary derivative slices for this dimension: no allocation needed.
-            let u_start = &start_bd[d * m..(d + 1) * m];
-            let u_end = &end_bd[d * m..(d + 1) * m];
-            thomas_row(
-                waypoints,
-                (d, n, ns, m, n_coef),
-                &bm,
-                (u_start, u_end),
-                chunk,
-            )
-        },
-    )?;
+    let solve_dim = |(d, chunk): (usize, &mut [f64])| -> Result<(), PathError> {
+        // Boundary derivative slices for this dimension: no allocation needed.
+        let u_start = &start_bd[d * m..(d + 1) * m];
+        let u_end = &end_bd[d * m..(d + 1) * m];
+        thomas_row(
+            waypoints,
+            (d, n, ns, m, n_coef),
+            &bm,
+            (u_start, u_end),
+            chunk,
+        )
+    };
+    // Each dimension is an independent O(N) solve. Waking the thread pool only
+    // pays off once there is enough work to share out.
+    if dim <= 1 || coeffs.len() <= PARALLEL_MIN_COEFFS {
+        coeffs
+            .chunks_mut(chunk_len)
+            .enumerate()
+            .try_for_each(solve_dim)?;
+    } else {
+        coeffs
+            .par_chunks_mut(chunk_len)
+            .enumerate()
+            .try_for_each(solve_dim)?;
+    }
 
     Ok(coeffs)
 }

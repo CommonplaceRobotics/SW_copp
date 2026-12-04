@@ -456,31 +456,43 @@ impl<M: RobotBasic> Robot<M> {
             &axial_velocity_min,
             "axial_velocity",
         )?;
-        // Add new axial velocity constraints
-        let mut amax_new =
-            DMatrix::<f64>::from_element(self.dim(), axial_velocity_max.ncols(), f64::INFINITY);
-        let func = |start_idx: usize, ncols: usize, offset: usize| {
-            let amax_ = self.constraints.dq.columns(start_idx, ncols).zip_zip_map(
-                &axial_velocity_max.columns(offset, ncols),
-                &axial_velocity_min.columns(offset, ncols),
-                |dq, vmax, vmin| {
-                    if dq > 0.0 {
-                        (vmax / dq).powi(2)
-                    } else if dq < 0.0 {
-                        (vmin / dq).powi(2)
-                    } else {
-                        f64::INFINITY
+        // Add new axial velocity constraints: per station, the smallest squared
+        // path-speed bound over all axes, taken straight from the stored `dq`.
+        let dim = self.dim();
+        let n = axial_velocity_max.ncols();
+        let mut amax_row = vec![f64::INFINITY; n];
+        if dim > 0 {
+            let rows_q = self.constraints.dq.nrows();
+            let dq = self.constraints.dq.as_slice();
+            let func = |start_idx: usize, ncols: usize, offset: usize| {
+                for (c, amax) in amax_row[offset..offset + ncols].iter_mut().enumerate() {
+                    let dq_col = &dq[(start_idx + c) * rows_q..][..dim];
+                    let mut smallest = f64::INFINITY;
+                    for (row, &dq) in dq_col.iter().enumerate() {
+                        let candidate = if dq > 0.0 {
+                            // SAFETY: `row < dim` rows and `offset + c < n` columns.
+                            let vmax = unsafe { *axial_velocity_max.get_unchecked((row, offset + c)) };
+                            (vmax / dq).powi(2)
+                        } else if dq < 0.0 {
+                            // SAFETY: as above.
+                            let vmin = unsafe { *axial_velocity_min.get_unchecked((row, offset + c)) };
+                            (vmin / dq).powi(2)
+                        } else {
+                            f64::INFINITY
+                        };
+                        // Column minimum with the reduction order of `Matrix::min`.
+                        if row == 0 || !(smallest <= candidate) {
+                            smallest = candidate;
+                        }
                     }
-                },
-            );
-            amax_new.columns_mut(offset, ncols).copy_from(&amax_);
-        };
-        let ncols_mat = self.constraints.capacity();
-        let start_idx = self.constraints.col_at_idx_s_unchecked(start_idx_s);
-        Constraints::circular_process(ncols_mat, start_idx, axial_velocity_max.ncols(), func);
-
-        self.constraints
-            .with_constraint_1order(&amax_new.as_view(), start_idx_s)?;
+                    *amax = smallest;
+                }
+            };
+            let ncols_mat = self.constraints.capacity();
+            let start_idx = self.constraints.col_at_idx_s_unchecked(start_idx_s);
+            Constraints::circular_process(ncols_mat, start_idx, n, func);
+            self.constraints.fuse_amax_row(&amax_row, start_idx_s)?;
+        }
 
         Ok(self)
     }
@@ -542,34 +554,11 @@ impl<M: RobotBasic> Robot<M> {
             "axial_acceleration",
         )?;
         // Add new axial acceleration constraints
-        let mut acc_a_new = DMatrix::<f64>::zeros(self.dim(), axial_acceleration_max.ncols());
-        let mut acc_b_new = DMatrix::<f64>::zeros(self.dim(), axial_acceleration_max.ncols());
-        let func = |start_idx: usize, ncols: usize, offset: usize| {
-            acc_a_new
-                .columns_mut(offset, ncols)
-                .copy_from(&self.constraints.ddq.columns(start_idx, ncols));
-            acc_b_new
-                .columns_mut(offset, ncols)
-                .copy_from(&self.constraints.dq.columns(start_idx, ncols));
-        };
-        let ncols_mat = self.constraints.capacity();
-        let start_idx = self.constraints.col_at_idx_s_unchecked(start_idx_s);
-        Constraints::circular_process(ncols_mat, start_idx, axial_acceleration_max.ncols(), func);
-        self.constraints
-            .with_constraint_2order(
-                &acc_a_new.as_view(),
-                &acc_b_new.as_view(),
-                &axial_acceleration_max.as_view(),
-                start_idx_s,
-                false,
-            )?
-            .with_constraint_2order(
-                &acc_a_new.as_view(),
-                &acc_b_new.as_view(),
-                &axial_acceleration_min.as_view(),
-                start_idx_s,
-                true,
-            )?;
+        self.constraints.append_axial_acceleration(
+            &axial_acceleration_max,
+            &axial_acceleration_min,
+            start_idx_s,
+        );
 
         Ok(self)
     }

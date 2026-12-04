@@ -54,7 +54,7 @@ use crate::diag::{ConstraintError, CoppError};
 use crate::path::Path;
 use core::f64;
 use itertools::{Itertools, izip};
-use nalgebra::{Const, DMatrix, DMatrixView, Dyn, Matrix, RowDVector, ViewStorage};
+use nalgebra::{Const, DMatrix, DMatrixView, Dyn, Matrix, RawStorage, RowDVector, ViewStorage};
 use std::cmp::{max, min};
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -280,6 +280,19 @@ fn adaptive_anchor_3order(
     Some((a_lin.sqrt() * a_active_sqrt).min(amax))
 }
 
+/// Borrow a matrix view as one column-major slice when its storage is contiguous.
+///
+/// Broadcast views (column stride `0`) and views with row padding return `None`.
+#[inline(always)]
+pub(crate) fn contiguous_slice<'a>(m: &'a InputMatrix<'_>) -> Option<&'a [f64]> {
+    if m.data.is_contiguous() {
+        // SAFETY: a contiguous view covers exactly `nrows * ncols` consecutive elements.
+        Some(unsafe { m.data.as_slice_unchecked() })
+    } else {
+        None
+    }
+}
+
 impl Constraints {
     /// Default number of constraint stations preallocated for a new container.
     pub const DEFAULT_CAPACITY: usize = 1000;
@@ -308,22 +321,24 @@ impl Constraints {
         Constraints {
             capacity_col,
             dim,
-            s: DMatrix::<f64>::zeros(1, capacity_col),
-            q: DMatrix::<f64>::zeros(dim, capacity_col),
-            dq: DMatrix::<f64>::zeros(dim, capacity_col),
-            ddq: DMatrix::<f64>::zeros(dim, capacity_col),
-            dddq: DMatrix::<f64>::zeros(dim, capacity_col),
-            amax: DMatrix::<f64>::from_element(1, capacity_col, f64::INFINITY),
-            acc_a: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            acc_b: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            acc_max: DMatrix::<f64>::from_element(2 * dim, capacity_col, f64::INFINITY),
-            jerk_a: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_b: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_c: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_d: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_max: DMatrix::<f64>::from_element(2 * dim, capacity_col, f64::INFINITY),
-            jerk_a_linear: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_max_linear: DMatrix::<f64>::from_element(2 * dim, capacity_col, f64::INFINITY),
+            s: Self::filled(1, capacity_col, 0.0),
+            q: Self::filled(dim, capacity_col, 0.0),
+            dq: Self::filled(dim, capacity_col, 0.0),
+            ddq: Self::filled(dim, capacity_col, 0.0),
+            // Third-order storage is materialized on first use; see
+            // `ensure_jerk_storage` and `copy_from_matrix_to_cirmatrix`.
+            dddq: Self::filled(0, capacity_col, 0.0),
+            amax: Self::filled(1, capacity_col, f64::INFINITY),
+            acc_a: Self::filled(2 * dim, capacity_col, 0.0),
+            acc_b: Self::filled(2 * dim, capacity_col, 0.0),
+            acc_max: Self::filled(2 * dim, capacity_col, f64::INFINITY),
+            jerk_a: Self::filled(0, capacity_col, 0.0),
+            jerk_b: Self::filled(0, capacity_col, 0.0),
+            jerk_c: Self::filled(0, capacity_col, 0.0),
+            jerk_d: Self::filled(0, capacity_col, 0.0),
+            jerk_max: Self::filled(0, capacity_col, f64::INFINITY),
+            jerk_a_linear: Self::filled(0, capacity_col, 0.0),
+            jerk_max_linear: Self::filled(0, capacity_col, f64::INFINITY),
             valid_rows_acc: BTreeMap::new(),
             valid_rows_jerk: BTreeMap::new(),
             valid_rows_q: BTreeMap::new(),
@@ -334,6 +349,38 @@ impl Constraints {
             len: 0,
             idx_s: 0,
         }
+    }
+
+    /// Build a `rows x cols` matrix holding `value` everywhere.
+    ///
+    /// Going through `vec!` lets zero matrices come straight from the
+    /// allocator's zeroed memory and other values from a plain fill, both of
+    /// which are far cheaper than nalgebra's element-wise constructor.
+    #[inline]
+    fn filled(rows: usize, cols: usize, value: f64) -> DMatrix<f64> {
+        DMatrix::from_vec(rows, cols, vec![value; rows * cols])
+    }
+
+    /// Allocate the third-order constraint matrices if that is still pending.
+    ///
+    /// A container that never receives third-order rows (every TOPP2/COPP2
+    /// problem) keeps these seven matrices empty, which removes most of the
+    /// memory a new container has to initialize. The first third-order call
+    /// materializes them with the shape and neutral values they would have had
+    /// from the start: `2 * dim` rows, zero coefficients, infinite bounds.
+    fn ensure_jerk_storage(&mut self) {
+        let rows = 2 * self.dim;
+        if self.jerk_a.nrows() > 0 || rows == 0 {
+            return;
+        }
+        let cols = self.capacity_col;
+        self.jerk_a = Self::filled(rows, cols, 0.0);
+        self.jerk_b = Self::filled(rows, cols, 0.0);
+        self.jerk_c = Self::filled(rows, cols, 0.0);
+        self.jerk_d = Self::filled(rows, cols, 0.0);
+        self.jerk_max = Self::filled(rows, cols, f64::INFINITY);
+        self.jerk_a_linear = Self::filled(rows, cols, 0.0);
+        self.jerk_max_linear = Self::filled(rows, cols, f64::INFINITY);
     }
 
     /// Calculate the physical column index in the circular buffer given a logical offset `col`.
@@ -421,7 +468,8 @@ impl Constraints {
     /// Number of rows currently allocated for third-order constraints.
     #[inline(always)]
     pub fn jerk_rows(&self) -> usize {
-        self.jerk_a.nrows()
+        // Not yet materialized storage still counts as its eventual `2 * dim` rows.
+        self.jerk_a.nrows().max(2 * self.dim)
     }
 
     /// Export station values in half-open interval `[idx_s_from, idx_s_to)`.
@@ -745,7 +793,7 @@ impl Constraints {
             (&mut self.jerk_max_linear, f64::INFINITY),
         ];
         for (mat, default_val) in matrices_to_move.into_iter() {
-            let mut new_mat = DMatrix::<f64>::from_element(mat.nrows(), new_capacity, default_val);
+            let mut new_mat = Self::filled(mat.nrows(), new_capacity, default_val);
             // Copy the data in two parts to handle the circular buffer wrap-around.
             new_mat
                 .columns_mut(0, len_copy)
@@ -797,16 +845,20 @@ impl Constraints {
             return Err(ConstraintError::NonIncreasingS { index: 0 });
         }
         // Check if s_new is strictly increasing
-        let check_s_new_increasing = s_new
-            .iter()
-            .zip(s_new.iter().skip(1))
-            .enumerate()
-            .find(|(_, (prev, curr))| prev >= curr);
-        if let Some((index, _)) = check_s_new_increasing {
+        let check_s_new_increasing = match contiguous_slice(&s_new) {
+            Some(values) if s_new.nrows() == 1 => values.windows(2).position(|w| w[0] >= w[1]),
+            _ => s_new
+                .iter()
+                .zip(s_new.iter().skip(1))
+                .position(|(prev, curr)| prev >= curr),
+        };
+        if let Some(index) = check_s_new_increasing {
             return Err(ConstraintError::NonIncreasingS { index });
         }
-        // Expand capacity if needed
-        self.expand_capacity(self.len + s_new.ncols() * 2);
+        // Expand capacity if needed. `expand_capacity` at least doubles whenever it
+        // has to grow, so repeated appends stay amortized without reserving twice
+        // the size of a segment that already fits.
+        self.expand_capacity(self.len + s_new.ncols());
         // Add new s values
         let start_idx = self.idx(self.len);
         Self::copy_from_matrix_to_cirmatrix(&mut self.s, &s_new, start_idx);
@@ -839,11 +891,187 @@ impl Constraints {
             mat.resize_vertically_mut(data.nrows(), 0.0);
         }
         let ncols_mat = mat.ncols();
+        if let Some(src) = contiguous_slice(data) {
+            // Contiguous source: plain block copies instead of strided element copies.
+            let rows = data.nrows();
+            let rows_mat = mat.nrows();
+            let dst = mat.as_mut_slice();
+            let func = |start_idx: usize, ncols: usize, offset: usize| {
+                if rows == rows_mat {
+                    dst[start_idx * rows..(start_idx + ncols) * rows]
+                        .copy_from_slice(&src[offset * rows..(offset + ncols) * rows]);
+                } else {
+                    for c in 0..ncols {
+                        dst[(start_idx + c) * rows_mat..][..rows]
+                            .copy_from_slice(&src[(offset + c) * rows..][..rows]);
+                    }
+                }
+            };
+            Self::circular_process(ncols_mat, start_idx, data.ncols(), func);
+            return;
+        }
         let func = |start_idx: usize, ncols: usize, offset: usize| {
             mat.view_mut((0, start_idx), (data.nrows(), ncols))
                 .copy_from(&data.columns(offset, ncols));
         };
         Self::circular_process(ncols_mat, start_idx, data.ncols(), func);
+    }
+
+    /// Append `rows` new rows per station below the existing rows of a circular matrix.
+    ///
+    /// This is [`Self::concat_from_matrix_to_cirmatrix`] with the source given as a
+    /// callback instead of a matrix view, so rows can be produced straight from
+    /// other buffers without an intermediate copy. `write(col, dest)` receives
+    /// the logical column offset inside the appended interval and the `rows`
+    /// destination entries of that station.
+    fn concat_rows_to_cirmatrix(
+        mat: &mut DMatrix<f64>,
+        valid_rows: &ValidRows,
+        (rows, ncols_new): (usize, usize),
+        start_idx: usize,
+        start_idx_s: usize,
+        mut write: impl FnMut(usize, &mut [f64]),
+    ) {
+        if ncols_new == 0 || rows == 0 {
+            return;
+        }
+        let ncols_mat = mat.ncols();
+        for (&idx_s_right, &(idx_s_left, num_valid_rows)) in
+            valid_rows.range((Excluded(start_idx_s), Included(start_idx_s + ncols_new)))
+        {
+            let idx_left = idx_s_left - start_idx_s;
+            let idx_right = idx_s_right - start_idx_s;
+            if mat.nrows() < num_valid_rows {
+                mat.resize_vertically_mut(num_valid_rows, 0.0);
+            }
+            let rows_mat = mat.nrows();
+            let row_from = num_valid_rows - rows;
+            let dst = mat.as_mut_slice();
+            let func = |start_idx_: usize, ncols: usize, offset: usize| {
+                for c in 0..ncols {
+                    write(
+                        idx_left + offset + c,
+                        &mut dst[(start_idx_ + c) * rows_mat + row_from..][..rows],
+                    );
+                }
+            };
+            Self::circular_process(ncols_mat, start_idx + idx_left, idx_right - idx_left, func);
+        }
+    }
+
+    /// Append the axial acceleration rows `ddq * a + dq * b <= acc_max` and
+    /// `-ddq * a - dq * b <= -acc_min` over `[idx_s, idx_s + ncols)`.
+    ///
+    /// Equivalent to two [`Self::with_constraint_2order`] calls whose coefficient
+    /// matrices are copies of the stored `ddq` / `dq` columns, without making
+    /// those copies. The caller has validated the interval, the bound shapes
+    /// (`dim x ncols`) and that `q`/`dq`/`ddq` are available.
+    pub(crate) fn append_axial_acceleration(
+        &mut self,
+        acc_max_new: &InputMatrix,
+        acc_min_new: &InputMatrix,
+        idx_s: usize,
+    ) {
+        let dim = self.dim;
+        let ncols = acc_max_new.ncols();
+        if ncols == 0 || dim == 0 {
+            return;
+        }
+        let start_idx = self.idx(idx_s - self.idx_s);
+        let capacity = self.capacity_col;
+        let rows_q = self.dq.nrows();
+        let (dq, ddq) = (self.dq.as_slice(), self.ddq.as_slice());
+        // Physical start of the derivative column at logical offset `col`.
+        let derivative_col = |col: usize| {
+            let physical = start_idx + col;
+            (if physical >= capacity {
+                physical - capacity
+            } else {
+                physical
+            }) * rows_q
+        };
+        for (bound, is_negative) in [(acc_max_new, false), (acc_min_new, true)] {
+            Self::update_valid_rows(
+                &mut self.valid_rows_acc,
+                idx_s,
+                idx_s + ncols,
+                dim,
+                ModeUpdateValidRows::AddValues,
+            );
+            let sign = if is_negative { -1.0 } else { 1.0 };
+            for (mat, source) in [(&mut self.acc_a, ddq), (&mut self.acc_b, dq)] {
+                Self::concat_rows_to_cirmatrix(
+                    mat,
+                    &self.valid_rows_acc,
+                    (dim, ncols),
+                    start_idx,
+                    idx_s,
+                    |col, dest| {
+                        let src = &source[derivative_col(col)..][..dim];
+                        if is_negative {
+                            for (d, &v) in dest.iter_mut().zip(src) {
+                                *d = v * sign;
+                            }
+                        } else {
+                            dest.copy_from_slice(src);
+                        }
+                    },
+                );
+            }
+            Self::concat_rows_to_cirmatrix(
+                &mut self.acc_max,
+                &self.valid_rows_acc,
+                (dim, ncols),
+                start_idx,
+                idx_s,
+                |col, dest| {
+                    for (row, d) in dest.iter_mut().enumerate() {
+                        // SAFETY: `row < dim == bound.nrows()` and `col < ncols == bound.ncols()`.
+                        let v = unsafe { *bound.get_unchecked((row, col)) };
+                        *d = if is_negative { v * sign } else { v };
+                    }
+                },
+            );
+            Self::merge_valid_rows(&mut self.valid_rows_acc, idx_s, idx_s + ncols);
+        }
+    }
+
+    /// Tighten `amax` over `[idx_s, idx_s + amax_row.len())` with one candidate per station.
+    ///
+    /// This is the fusion step of [`Self::with_constraint_1order`] for an input
+    /// that has already been reduced to its column minima.
+    pub(crate) fn fuse_amax_row(
+        &mut self,
+        amax_row: &[f64],
+        idx_s: usize,
+    ) -> Result<(), ConstraintError> {
+        if amax_row.is_empty() {
+            return Ok(());
+        }
+        // Same reduction as `RowDVector::min`: keep the accumulator while it is `<=`.
+        let mut smallest = amax_row[0];
+        for &v in &amax_row[1..] {
+            if !(smallest <= v) {
+                smallest = v;
+            }
+        }
+        if smallest <= 0.0 {
+            return Err(ConstraintError::NonPositiveA);
+        }
+        let start_idx = self.idx(idx_s - self.idx_s);
+        let ncols_mat = self.amax.ncols();
+        let rows = self.amax.nrows();
+        let amax = self.amax.as_mut_slice();
+        let func = |start_idx_: usize, ncols: usize, offset: usize| {
+            for (a_self, &a_new) in amax[start_idx_ * rows..(start_idx_ + ncols) * rows]
+                .iter_mut()
+                .zip(&amax_row[offset..offset + ncols])
+            {
+                *a_self = a_self.min(a_new);
+            }
+        };
+        Self::circular_process(ncols_mat, start_idx, amax_row.len(), func);
+        Ok(())
     }
 
     /// Execute a callback over a circular column interval as up to two segments.
@@ -1439,6 +1667,7 @@ impl Constraints {
             self.valid_ids_linear_jerk = (0, 0);
         }
         // Add new third-order constraints
+        self.ensure_jerk_storage();
         let start_idx = self.idx(idx_s - self.idx_s);
 
         Self::update_valid_rows(
@@ -1529,6 +1758,7 @@ impl Constraints {
 
         // Record the floor so `stationary_constraint_topp3` floors the same quantity.
         self.a_linearization_floor = a_linearization_floor;
+        self.ensure_jerk_storage();
 
         let a_linear_half = a_linear
             .iter()
@@ -1657,6 +1887,7 @@ impl Constraints {
 
         // Record the floor so `stationary_constraint_topp3` floors the same quantity.
         self.a_linearization_floor = a_linearization_floor;
+        self.ensure_jerk_storage();
 
         let n = a_linear.len();
         let ordinary_interval_end = n - 1 - num_stationary.1;
