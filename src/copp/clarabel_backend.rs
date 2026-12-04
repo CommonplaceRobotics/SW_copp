@@ -217,6 +217,52 @@ impl ClarabelOptionsBuilder {
         self
     }
 
+    /// Opt-in speed preset: trade the last digits of solver accuracy for a
+    /// roughly 2.3x to 2.5x shorter Clarabel solve.
+    ///
+    /// **This changes the numerical result.** It is never applied implicitly;
+    /// [`new`](ClarabelOptionsBuilder::new) keeps the exact default settings.
+    ///
+    /// The preset modifies the Clarabel settings currently held by the builder:
+    /// - `iterative_refinement_enable = false` (the refinement of every KKT
+    ///   solve is the dominant cost of the default configuration);
+    /// - `max_step_fraction = 0.95`;
+    /// - `tol_gap_abs = tol_gap_rel = tol_feas = 1e-6` (Clarabel default: `1e-8`).
+    ///
+    /// Measured on the 3-axis, 1001-station TOPP3-SOCP reference problem: the
+    /// solve drops from about 290 ms to about 120 ms, Clarabel terminates with
+    /// `Solved` after 28 instead of `AlmostSolved` after 36 iterations, and the
+    /// traversal time differs from the default result by less than `1e-7`
+    /// relative. Constraints are satisfied to the relaxed feasibility
+    /// tolerance `1e-6` instead of `1e-8`.
+    ///
+    /// Call it before any further manual change of the Clarabel settings;
+    /// [`clarabel_setting`](ClarabelOptionsBuilder::clarabel_setting) replaces
+    /// the settings and therefore discards the preset.
+    ///
+    /// ```rust
+    /// use copp::solver::copp2_socp::ClarabelOptionsBuilder;
+    ///
+    /// let options = ClarabelOptionsBuilder::new()
+    ///     .fast_preset()
+    ///     .build()
+    ///     .expect("valid options");
+    /// assert!(!options.clarabel_settings().iterative_refinement_enable);
+    ///
+    /// // The default stays untouched.
+    /// let default = ClarabelOptionsBuilder::new().build().expect("valid options");
+    /// assert!(default.clarabel_settings().iterative_refinement_enable);
+    /// ```
+    #[inline]
+    pub fn fast_preset(mut self) -> Self {
+        self.clarabel_settings.iterative_refinement_enable = false;
+        self.clarabel_settings.max_step_fraction = 0.95;
+        self.clarabel_settings.tol_gap_abs = 1e-6;
+        self.clarabel_settings.tol_gap_rel = 1e-6;
+        self.clarabel_settings.tol_feas = 1e-6;
+        self
+    }
+
     /// Allow [`SolverStatus::AlmostSolved`](clarabel::solver::SolverStatus::AlmostSolved).
     /// This is enabled by default; pass `false` for a strict solved-only policy.
     /// Rationale: [`AlmostSolved`](clarabel::solver::SolverStatus::AlmostSolved) usually means the solver is very close to strict tolerances and the returned primal vector is often practically usable.

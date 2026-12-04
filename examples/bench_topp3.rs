@@ -23,6 +23,7 @@ fn main() -> Result<(), CoppError> {
         .unwrap_or(1001);
     let mut best = [f64::INFINITY; 6];
     let mut fp = 0u64;
+    let mut t_final = 0.0f64;
     for _ in 0..reps {
         let t0 = std::time::Instant::now();
         // 1) Deterministic 3-axis Lissajous path q(s), s in [0, 1]
@@ -81,9 +82,12 @@ fn main() -> Result<(), CoppError> {
         // `amax` bounds.
         robot.constraints.amax_substitute(&a_ra0, 0)?;
 
-        let options_socp = ClarabelOptionsBuilder::new()
-            .allow_almost_solved(true)
-            .build()?;
+        // FAST=1 selects the opt-in speed preset (changes the numerical result).
+        let mut builder = ClarabelOptionsBuilder::new().allow_almost_solved(true);
+        if std::env::var("FAST").is_ok_and(|v| v == "1") {
+            builder = builder.fast_preset();
+        }
+        let options_socp = builder.build()?;
 
         let profile_qp1 = {
             // build_with_linearization() converts nonlinear jerk rows into cached
@@ -137,10 +141,10 @@ fn main() -> Result<(), CoppError> {
             }
         }
         fp = h;
-        let _ = t_final1;
+        t_final = t_final1;
     }
     println!(
-        "N={nn} robot={:.3} topp2={:.3} lin+socp={:.3} (lin={:.3}) post={:.3} total={:.3} ms hash={fp:016x}",
+        "N={nn} robot={:.3} topp2={:.3} lin+socp={:.3} (lin={:.3}) post={:.3} total={:.3} ms t_final={t_final:.12} hash={fp:016x}",
         best[0] * 1e3,
         best[1] * 1e3,
         best[2] * 1e3,
