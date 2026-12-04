@@ -549,6 +549,16 @@ impl<M: RobotBasic> Robot<M> {
                 // Checked once for the whole segment, so that the sweep can
                 // index the stored `dq` columns without bounds checks.
                 assert!((start_idx + ncols - 1) * rows_q + dim <= dq.len());
+                // `UpperBound` is a safe trait, so the shape of the views is
+                // verified here rather than trusted: the unchecked element
+                // access below relies on it.
+                assert!(
+                    axial_velocity_max.nrows() >= dim
+                        && axial_velocity_min.nrows() >= dim
+                        && axial_velocity_max.ncols() >= offset + ncols
+                        && axial_velocity_min.ncols() >= offset + ncols,
+                    "axial velocity bounds do not have the shape dim x ncols"
+                );
                 let columns = match (columns_max, columns_min) {
                     (Some(upper), Some(lower))
                         if upper.holds_columns(dim, offset + ncols)

@@ -1163,6 +1163,16 @@ impl Constraints {
                         && last_src + dim <= dq.len()
                         && last_src + dim <= ddq.len()
                 );
+                // The bound views may come from a user implementation of a
+                // safe trait, so their shape is verified here rather than
+                // trusted: the unchecked element access relies on it.
+                assert!(
+                    acc_max_new.nrows() >= dim
+                        && acc_min_new.nrows() >= dim
+                        && acc_max_new.ncols() >= col_from + ncols_part
+                        && acc_min_new.ncols() >= col_from + ncols_part,
+                    "axial acceleration bounds do not have the shape dim x ncols"
+                );
                 let columns = match bounds {
                     (Some(upper), Some(lower))
                         if upper.holds_columns(dim, col_from + ncols_part)
