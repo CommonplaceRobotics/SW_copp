@@ -315,9 +315,7 @@ impl SplinePath {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("fma") {
             // SAFETY: the `fma` feature was just detected on the running CPU.
-            return unsafe {
-                self.eval_at_fma::<ORDER>(s, dim, q_col, dq_col, ddq_col, dddq_col)
-            };
+            return unsafe { self.eval_at_fma::<ORDER>(s, dim, q_col, dq_col, ddq_col, dddq_col) };
         }
         self.eval_at_impl::<ORDER>(s, dim, q_col, dq_col, ddq_col, dddq_col)
     }

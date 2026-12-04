@@ -192,7 +192,7 @@ fn reach_set2_core<const BIDIRECTION: bool>(
         crate::verbosity_log!(crate::diag::Verbosity::Summary, "Backward pass started.");
     }
 
-    let mut a_b = Vec::<(f64, f64, f64)>::with_capacity(2 + 2 * problem.constraints.acc_rows());
+    let mut a_b = Vec::<(f64, f64, f64)>::with_capacity(3 + 2 * problem.constraints.acc_rows());
     let mut a_max_next = problem.a_boundary.1;
     let mut a_min_next = problem.a_boundary.1;
     for (k, (a_max_k, a_min_k)) in a_max
@@ -258,9 +258,11 @@ fn reach_set2_core<const BIDIRECTION: bool>(
                 skip_test.push(0.0, amax_k - 1.0 * a_min_seed, options.lp_feas_tol);
                 let mut a_curr_upper = f64::INFINITY.min((amax_k + 0.0 * a_next_abs) / 1.0);
                 a_b.clear();
-                a_b.push((1.0, 0.0, a_max_next));
-                a_b.push((-1.0, 0.0, -a_min_next));
-                a_b.push((0.0, 1.0, amax_k));
+                a_b.extend_from_slice(&[
+                    (1.0, 0.0, a_max_next),
+                    (-1.0, 0.0, -a_min_next),
+                    (0.0, 1.0, amax_k),
+                ]);
                 rows.fill_acc_topp2_normalized::<true>(&mut a_b, idx_s, |(a, b, c)| {
                     skip_test.push(a, c - b * a_min_seed, options.lp_feas_tol);
                     if b > EPS_ZERO {
@@ -691,22 +693,21 @@ fn backward_bound_from_upper<const MAX: bool, const MIN: bool>(
     };
 
     let a_curr_min = if MIN {
-        let a_curr_min_neg =
-            match lp_2d_max_y_warm_fast::<true>(a_b, warm_start.x0, lp_fea_tol) {
-                Some(a_curr_min_neg) => a_curr_min_neg,
-                None => {
-                    // Better than transform the sign inside the LP kernel itself.
-                    a_b.iter_mut().for_each(|(_, b, _)| {
-                        *b = -*b;
-                    });
-                    lp_2d_incre_max_y::<_, false>(
-                        a_b,
-                        &warm_start,
-                        &LpToleranceOptions::with_feas_tol(lp_fea_tol),
-                    )
-                    .1
-                }
-            };
+        let a_curr_min_neg = match lp_2d_max_y_warm_fast::<true>(a_b, warm_start.x0, lp_fea_tol) {
+            Some(a_curr_min_neg) => a_curr_min_neg,
+            None => {
+                // Better than transform the sign inside the LP kernel itself.
+                a_b.iter_mut().for_each(|(_, b, _)| {
+                    *b = -*b;
+                });
+                lp_2d_incre_max_y::<_, false>(
+                    a_b,
+                    &warm_start,
+                    &LpToleranceOptions::with_feas_tol(lp_fea_tol),
+                )
+                .1
+            }
+        };
         -(a_curr_min_neg.min(0.0))
     } else {
         0.0

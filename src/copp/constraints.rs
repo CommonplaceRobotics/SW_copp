@@ -51,11 +51,12 @@
 
 use crate::copp::copp2::stable::basic::a_to_b_topp2;
 use crate::diag::{ConstraintError, CoppError};
-use crate::math::numerical::normalize_lp2d_row;
 use crate::path::Path;
 use core::f64;
 use itertools::{Itertools, izip};
-use nalgebra::{Const, DMatrix, DMatrixView, Dyn, Matrix, RawStorage, RowDVector, ViewStorage};
+use nalgebra::{
+    Const, DMatrix, DMatrixView, Dim, Dyn, Matrix, RawStorage, RowDVector, ViewStorage,
+};
 use std::cmp::{max, min};
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -292,6 +293,58 @@ pub(crate) fn contiguous_slice<'a>(m: &'a InputMatrix<'_>) -> Option<&'a [f64]> 
     } else {
         None
     }
+}
+
+/// Column access to an [`InputMatrix`] through a plain slice.
+///
+/// Covers the two layouts the inputs come in: densely stored columns, and one
+/// column broadcast over all stations (column stride 0).
+#[derive(Clone, Copy)]
+pub(crate) struct InputColumns<'a> {
+    data: &'a [f64],
+    nrows: usize,
+    stride: usize,
+}
+
+impl<'a> InputColumns<'a> {
+    /// The entries of column `col`.
+    #[inline(always)]
+    pub(crate) fn col(&self, col: usize) -> &'a [f64] {
+        &self.data[col * self.stride..][..self.nrows]
+    }
+
+    /// Every distinct stored entry; a broadcast column is listed once.
+    #[inline(always)]
+    pub(crate) fn distinct_entries(&self) -> &'a [f64] {
+        self.data
+    }
+}
+
+/// Slice access to the columns of `m`, or `None` for an empty matrix or a
+/// column stride that is neither dense nor broadcast.
+#[inline]
+pub(crate) fn input_columns<'a>(m: &'a InputMatrix<'_>) -> Option<InputColumns<'a>> {
+    let (nrows, ncols) = m.shape();
+    if nrows == 0 || ncols == 0 {
+        return None;
+    }
+    let stride = m.data.strides().1.value();
+    let len = if stride == nrows {
+        nrows * ncols
+    } else if stride == 0 {
+        nrows
+    } else {
+        return None;
+    };
+    // SAFETY: the view has at least one column of `nrows` consecutive elements
+    // (row stride 1); with a dense column stride its `ncols` columns are
+    // consecutive as well.
+    let data = unsafe { std::slice::from_raw_parts(m.data.ptr(), len) };
+    Some(InputColumns {
+        data,
+        nrows,
+        stride,
+    })
 }
 
 impl Constraints {
@@ -925,6 +978,9 @@ impl Constraints {
     /// matrices are copies of the stored `ddq` / `dq` columns, without making
     /// those copies. The caller has validated the interval, the bound shapes
     /// (`dim x ncols`) and that `q`/`dq`/`ddq` are available.
+    // The mirrored rows are written as `x * -1.0`, the operation the general
+    // append applies to them, rather than as a negation.
+    #[allow(clippy::neg_multiply)]
     pub(crate) fn append_axial_acceleration(
         &mut self,
         acc_max_new: &InputMatrix,
@@ -988,11 +1044,10 @@ impl Constraints {
         let acc_a = self.acc_a.as_mut_slice();
         let acc_b = self.acc_b.as_mut_slice();
         let acc_max = self.acc_max.as_mut_slice();
-        let bounds = (
-            contiguous_slice(acc_max_new),
-            contiguous_slice(acc_min_new),
-        );
-        for (idx_s_left, idx_s_right, num_valid_rows) in leaves(&self.valid_rows_acc, idx_s, idx_s_end) {
+        let bounds = (input_columns(acc_max_new), input_columns(acc_min_new));
+        for (idx_s_left, idx_s_right, num_valid_rows) in
+            leaves(&self.valid_rows_acc, idx_s, idx_s_end)
+        {
             let idx_left = idx_s_left - idx_s;
             let idx_right = idx_s_right - idx_s;
             // The upper-bound rows sit directly above the lower-bound rows.
@@ -1015,8 +1070,8 @@ impl Constraints {
                     }
                     match bounds {
                         (Some(upper), Some(lower)) => {
-                            let upper = &upper[col * dim..(col + 1) * dim];
-                            let lower = &lower[col * dim..(col + 1) * dim];
+                            let upper = upper.col(col);
+                            let lower = lower.col(col);
                             for row in 0..dim {
                                 max_pos[row] = upper[row];
                                 max_neg[row] = lower[row] * -1.0;
@@ -1042,6 +1097,7 @@ impl Constraints {
     ///
     /// This is the fusion step of [`Self::with_constraint_1order`] for an input
     /// that has already been reduced to its column minima.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     pub(crate) fn fuse_amax_row(
         &mut self,
         amax_row: &[f64],
@@ -2872,6 +2928,8 @@ pub(crate) struct Topp2Rows<'a> {
     idx_s: usize,
     /// Cached validity leaf: stations in `[leaf.0, leaf.1)` have `leaf.2` rows.
     leaf: (usize, usize, usize),
+    /// Scratch of [`normalized_block`]: `(|a| bits, |b| bits, scale)` per row.
+    norm_memo: [(u64, u64, f64); NORM_MEMO_LEN],
 }
 
 impl<'a> Topp2Rows<'a> {
@@ -2991,6 +3049,13 @@ impl<'a> Topp2Rows<'a> {
 
     /// Append the unit-normalized rows of edge `idx_s -> idx_s+1` to `a_b` and
     /// pass each of them to `visit` as it is produced.
+    ///
+    /// Same rows, in the same order, as [`Self::fill_acc_topp2`] followed by
+    /// `normalize_lp2d`. The scale of a row depends only on the magnitudes of
+    /// its two coefficients, and two-sided bounds store each row a second time
+    /// with the signs reversed, half a block further down. Such a row reuses
+    /// the scale of its partner instead of taking the square root and the
+    /// reciprocal again.
     #[inline(always)]
     pub(crate) fn fill_acc_topp2_normalized<const REV: bool>(
         &mut self,
@@ -2998,16 +3063,135 @@ impl<'a> Topp2Rows<'a> {
         idx_s: usize,
         mut visit: impl FnMut((f64, f64, f64)),
     ) {
-        let a_b = std::cell::RefCell::new(a_b);
-        self.for_each_acc_topp2::<REV>(
-            idx_s,
-            |n| a_b.borrow_mut().reserve(n),
-            |a, b, c| {
-                let row = normalize_lp2d_row((a, b, c));
-                a_b.borrow_mut().push(row);
-                visit(row);
+        let col_curr = self.col(idx_s);
+        let col_next = self.col(idx_s + 1);
+        let ds_double_down = 0.5 / (self.s[col_next] - self.s[col_curr]);
+        let rows_curr = self.rows_at(idx_s);
+        let rows_next = self.rows_at(idx_s + 1);
+        a_b.reserve(rows_curr + rows_next);
+        // At most `rows_curr + rows_next` rows follow, and room for them has
+        // just been reserved, so they are written without a capacity check each.
+        let start = a_b.len();
+        let buffer = a_b.as_mut_ptr();
+        let mut len = start;
+        let mut emit = |row: (f64, f64, f64)| {
+            debug_assert!(len < start + rows_curr + rows_next);
+            // SAFETY: `len` stays below the reserved capacity, see above.
+            unsafe { buffer.add(len).write(row) };
+            len += 1;
+            visit(row);
+        };
+        let memo = &mut self.norm_memo;
+        let from = col_curr * self.acc_rows;
+        normalized_block(
+            &self.acc_a[from..from + rows_curr],
+            &self.acc_b[from..from + rows_curr],
+            &self.acc_max[from..from + rows_curr],
+            memo,
+            |acc_a, acc_b| {
+                // acc_a * a_curr + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
+                let acc_b_scaled = acc_b * ds_double_down;
+                if REV {
+                    (acc_b_scaled, acc_a - acc_b_scaled)
+                } else {
+                    (acc_a - acc_b_scaled, acc_b_scaled)
+                }
             },
+            &mut emit,
         );
+        let from = col_next * self.acc_rows;
+        normalized_block(
+            &self.acc_a[from..from + rows_next],
+            &self.acc_b[from..from + rows_next],
+            &self.acc_max[from..from + rows_next],
+            memo,
+            |acc_a, acc_b| {
+                // acc_a * a_next + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
+                let acc_b_scaled = acc_b * ds_double_down;
+                if REV {
+                    (acc_a + acc_b_scaled, -acc_b_scaled)
+                } else {
+                    (-acc_b_scaled, acc_a + acc_b_scaled)
+                }
+            },
+            &mut emit,
+        );
+        // SAFETY: the elements `start..len` were initialized above.
+        unsafe { a_b.set_len(len) };
+    }
+}
+
+/// Largest half block for which [`normalized_block`] pairs rows.
+const NORM_MEMO_LEN: usize = 16;
+
+/// Emit the unit-normalized rows of one station block.
+///
+/// `coefficients(acc_a, acc_b)` gives the two coefficients of a row. Rows with
+/// a non-finite bound are skipped. The first half of the block records the
+/// scale of each row in `memo`; a row of the second half whose coefficients
+/// have the same magnitudes as its partner's takes the scale from there.
+#[inline(always)]
+fn normalized_block(
+    acc_a: &[f64],
+    acc_b: &[f64],
+    acc_max: &[f64],
+    memo: &mut [(u64, u64, f64); NORM_MEMO_LEN],
+    coefficients: impl Fn(f64, f64) -> (f64, f64),
+    mut emit: impl FnMut((f64, f64, f64)),
+) {
+    const MAGNITUDE: u64 = !(1 << 63);
+    // NaN stands for "no direction": the row becomes all zeros.
+    #[inline(always)]
+    fn scale_of(a: f64, b: f64) -> f64 {
+        let norm = (a * a + b * b).sqrt();
+        if norm > 0.0 && norm.is_finite() {
+            1.0 / norm
+        } else {
+            f64::NAN
+        }
+    }
+    #[inline(always)]
+    fn scaled(a: f64, b: f64, c: f64, scale: f64) -> (f64, f64, f64) {
+        if scale.is_nan() {
+            (0.0, 0.0, 0.0)
+        } else {
+            (a * scale, b * scale, c * scale)
+        }
+    }
+    let rows = acc_max.len();
+    let (acc_a, acc_b) = (&acc_a[..rows], &acc_b[..rows]);
+    let half = rows / 2;
+    if !rows.is_multiple_of(2) || half > NORM_MEMO_LEN {
+        for row in 0..rows {
+            if acc_max[row].is_finite() {
+                let (a, b) = coefficients(acc_a[row], acc_b[row]);
+                emit(scaled(a, b, acc_max[row], scale_of(a, b)));
+            }
+        }
+        return;
+    }
+    let memo = &mut memo[..half];
+    for row in 0..half {
+        // Recorded for skipped rows as well, so the second half never reads a
+        // stale entry.
+        let (a, b) = coefficients(acc_a[row], acc_b[row]);
+        let scale = scale_of(a, b);
+        memo[row] = (a.to_bits() & MAGNITUDE, b.to_bits() & MAGNITUDE, scale);
+        if acc_max[row].is_finite() {
+            emit(scaled(a, b, acc_max[row], scale));
+        }
+    }
+    for row in half..rows {
+        if acc_max[row].is_finite() {
+            let (a, b) = coefficients(acc_a[row], acc_b[row]);
+            let (key_a, key_b, scale) = memo[row - half];
+            let scale = if (a.to_bits() & MAGNITUDE, b.to_bits() & MAGNITUDE) == (key_a, key_b) {
+                scale
+            } else {
+                scale_of(a, b)
+            };
+            emit(scaled(a, b, acc_max[row], scale));
+        }
     }
 }
 
@@ -3028,6 +3212,7 @@ impl Constraints {
             head_col: self.head_col,
             idx_s: self.idx_s,
             leaf: (0, 0, 0),
+            norm_memo: [(0, 0, 0.0); NORM_MEMO_LEN],
         }
     }
 }

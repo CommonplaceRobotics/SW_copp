@@ -493,11 +493,11 @@ mod tests {
     use super::*;
     use crate::copp::InterpolationMode;
     use crate::copp::constraints::Constraints;
-    use crate::math::numerical::{LpToleranceOptions, lp_1d};
     use crate::copp::copp2::stable::basic::{
         Topp2ProblemBuilder, a_to_b_topp2, s_to_t_topp2, t_to_s_topp2,
     };
     use crate::copp::copp2::stable::reach_set2::ReachSet2OptionsBuilder;
+    use crate::math::numerical::{LpToleranceOptions, lp_1d};
     use crate::path::{
         Path, SplineConfig, add_symmetric_axial_limits_for_test, lissajous_path_for_test,
     };

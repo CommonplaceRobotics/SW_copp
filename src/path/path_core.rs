@@ -961,6 +961,7 @@ impl SerialProbe {
 ///
 /// Validate + AD-evaluate + write in one pass, directly into the output buffers.
 /// Short or cheap batches stay on the calling thread; see [`SerialProbe`].
+#[allow(clippy::needless_range_loop)]
 fn eval_parametric(
     eval_fn: &ParametricFn,
     path: &Path,
@@ -1072,6 +1073,7 @@ fn eval_parametric(
 ///   - [`Order::Three`](Order::Three) => `eval_at::<3>` (q, dq, ddq, dddq)
 ///
 /// Short batches stay on the calling thread; see [`SerialProbe`].
+#[allow(clippy::needless_range_loop)]
 fn eval_spline(
     spline: &SplinePath,
     path: &Path,

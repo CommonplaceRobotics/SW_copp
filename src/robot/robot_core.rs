@@ -35,7 +35,7 @@
 //!   This guarantees the zero-state neighborhood remains strictly feasible after
 //!   normalization.
 
-use crate::copp::constraints::{AsInputMatrix1D, Constraints, InputMatrix};
+use crate::copp::constraints::{AsInputMatrix1D, Constraints, InputMatrix, input_columns};
 use crate::diag::{ConstraintError, CoppError, RobotDynamicsError};
 use crate::path::Path;
 use nalgebra::{Const, DMatrix, Dyn, Matrix, ViewStorage};
@@ -233,8 +233,15 @@ impl<M: RobotBasic> Robot<M> {
         lower: &InputMatrix,
         bound_name: &'static str,
     ) -> Result<(), ConstraintError> {
-        let upper_valid = upper.iter().all(|&u| u > 0.0);
-        let lower_valid = lower.iter().all(|&l| l < 0.0);
+        // A broadcast bound holds each value once; checking it once is enough.
+        let upper_valid = match input_columns(upper) {
+            Some(columns) => columns.distinct_entries().iter().all(|&u| u > 0.0),
+            None => upper.iter().all(|&u| u > 0.0),
+        };
+        let lower_valid = match input_columns(lower) {
+            Some(columns) => columns.distinct_entries().iter().all(|&l| l < 0.0),
+            None => lower.iter().all(|&l| l < 0.0),
+        };
         if upper_valid && lower_valid {
             Ok(())
         } else {
@@ -419,6 +426,7 @@ impl<M: RobotBasic> Robot<M> {
     ///
     /// # Returns
     /// Returns `&mut Self` for chaining on success.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     pub fn with_axial_velocity<T1, T2>(
         &mut self,
         axial_velocity_max: T1,
@@ -464,18 +472,32 @@ impl<M: RobotBasic> Robot<M> {
         if dim > 0 {
             let rows_q = self.constraints.dq.nrows();
             let dq = self.constraints.dq.as_slice();
+            let columns_max = input_columns(&axial_velocity_max);
+            let columns_min = input_columns(&axial_velocity_min);
             let func = |start_idx: usize, ncols: usize, offset: usize| {
                 for (c, amax) in amax_row[offset..offset + ncols].iter_mut().enumerate() {
                     let dq_col = &dq[(start_idx + c) * rows_q..][..dim];
+                    let col_max = columns_max.map(|columns| columns.col(offset + c));
+                    let col_min = columns_min.map(|columns| columns.col(offset + c));
                     let mut smallest = f64::INFINITY;
                     for (row, &dq) in dq_col.iter().enumerate() {
                         let candidate = if dq > 0.0 {
-                            // SAFETY: `row < dim` rows and `offset + c < n` columns.
-                            let vmax = unsafe { *axial_velocity_max.get_unchecked((row, offset + c)) };
+                            let vmax = match col_max {
+                                Some(col) => col[row],
+                                // SAFETY: `row < dim` rows and `offset + c < n` columns.
+                                None => unsafe {
+                                    *axial_velocity_max.get_unchecked((row, offset + c))
+                                },
+                            };
                             (vmax / dq).powi(2)
                         } else if dq < 0.0 {
-                            // SAFETY: as above.
-                            let vmin = unsafe { *axial_velocity_min.get_unchecked((row, offset + c)) };
+                            let vmin = match col_min {
+                                Some(col) => col[row],
+                                // SAFETY: as above.
+                                None => unsafe {
+                                    *axial_velocity_min.get_unchecked((row, offset + c))
+                                },
+                            };
                             (vmin / dq).powi(2)
                         } else {
                             f64::INFINITY

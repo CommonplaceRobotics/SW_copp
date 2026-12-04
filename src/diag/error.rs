@@ -372,6 +372,11 @@ pub(crate) fn check_input_slice_not_nan_infinite(
     slice_name: &str,
     values: &[f64],
 ) -> Result<(), CoppError> {
+    // Valid input is the common case: decide it in one pass without early
+    // exits, and only search for the offending entry when there is one.
+    if values.iter().fold(true, |ok, value| ok & value.is_finite()) {
+        return Ok(());
+    }
     if let Some((index, value)) = values.iter().enumerate().find(|(_, value)| value.is_nan()) {
         Err(CoppError::InvalidInput(
             function_name.into(),
@@ -402,6 +407,14 @@ pub(crate) fn check_input_strictly_increasing(
     slice_name: &str,
     values: &[f64],
 ) -> Result<(), CoppError> {
+    if values.len() >= 2
+        && values[..values.len() - 1]
+            .iter()
+            .zip(&values[1..])
+            .fold(true, |ok, (left, right)| ok & (left < right))
+    {
+        return Ok(());
+    }
     if let Some(index) = values.windows(2).position(|pair| pair[0] >= pair[1]) {
         Err(CoppError::InvalidInput(
             function_name.into(),
@@ -446,6 +459,10 @@ pub(crate) fn check_input_slice_non_negative(
     values: &[f64],
 ) -> Result<(), CoppError> {
     check_input_slice_not_nan_infinite(function_name, slice_name, values)?;
+    // NaN was rejected above, so `>=` is the exact complement of `< 0.0`.
+    if values.iter().fold(true, |ok, value| ok & (*value >= 0.0)) {
+        return Ok(());
+    }
     if let Some((index, value)) = values.iter().enumerate().find(|(_, value)| **value < 0.0) {
         Err(CoppError::InvalidInput(
             function_name.into(),

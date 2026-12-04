@@ -816,7 +816,14 @@ fn lp_2d_incre_max_y_once<C: Lp2dIncCollector, W: WarmStartLp2d, const NORMALIZE
         for (i, &(a, b, c)) in a_b.iter().enumerate() {
             let ax = a * x;
             let by = b * y;
-            let excess = ax + by - c - epsilon.max(EPS_ROUNDING * (ax.abs() + by.abs() + c.abs()));
+            // `epsilon.max(rounding)` for a non-NaN `epsilon`.
+            let rounding = EPS_ROUNDING * (ax.abs() + by.abs() + c.abs());
+            let slack = if rounding > epsilon {
+                rounding
+            } else {
+                epsilon
+            };
+            let excess = ax + by - c - slack;
             if excess > worst {
                 worst = excess;
                 worst_row = i;
@@ -990,14 +997,16 @@ fn fast_step_2d<const FLIP: bool>(
 /// verification only revisits rows up to the last pivot: every later row was
 /// tested at the final point by the incremental pass with a threshold that is
 /// never looser than the verification's, so it cannot be reported there.
-#[inline]
+#[inline(always)]
 pub(crate) fn lp_2d_max_y_warm_fast<const FLIP: bool>(
     rows: &[(f64, f64, f64)],
     x0: (f64, f64),
     epsilon: f64,
 ) -> Option<f64> {
     const SKIP: usize = 3;
-    if rows.len() < SKIP {
+    // A NaN tolerance is left to the general solver, so that below `epsilon`
+    // can be compared directly where that solver takes `epsilon.max(..)`.
+    if rows.len() < SKIP || epsilon.is_nan() {
         return None;
     }
     let epsilon_1d = epsilon * EPS_SCALE;
@@ -1027,7 +1036,14 @@ pub(crate) fn lp_2d_max_y_warm_fast<const FLIP: bool>(
             let b = if FLIP { -b } else { b };
             let ax = a * x;
             let by = b * y;
-            let excess = ax + by - c - epsilon.max(EPS_ROUNDING * (ax.abs() + by.abs() + c.abs()));
+            // `epsilon.max(rounding)` for a non-NaN `epsilon`.
+            let rounding = EPS_ROUNDING * (ax.abs() + by.abs() + c.abs());
+            let slack = if rounding > epsilon {
+                rounding
+            } else {
+                epsilon
+            };
+            let excess = ax + by - c - slack;
             if excess > 0.0 {
                 return None;
             }

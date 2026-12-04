@@ -105,14 +105,33 @@ pub fn a_to_b_topp2(s: &[f64], a: &[f64]) -> Result<Vec<f64>, CoppError> {
 pub fn s_to_t_topp2(s: &[f64], a: &[f64], t0: f64) -> Result<(f64, Vec<f64>), CoppError> {
     check_topp2_sa("s_to_t_topp2", s, a)?;
     check_input_not_nan_infinite("s_to_t_topp2", "t0", t0)?;
-    check_topp2_time_denominator("s_to_t_topp2", a)?;
+    check_input_slice_non_negative("s_to_t_topp2", "a", a)?;
     // Map s to t
-    let mut t_s = Vec::<f64>::with_capacity(s.len()); // t_s[i] = t(s[i]), begin from t0
+    let n = s.len();
+    // Each root is needed by the two intervals it borders; take it once.
+    let roots: Vec<f64> = a.iter().map(|value| value.sqrt()).collect();
+    // t_s[i] = t(s[i]), begin from t0. The interval durations are independent
+    // of each other, so they are computed first and accumulated afterwards.
+    let mut t_s = vec![t0; n];
+    let mut denominators_valid = true;
+    for (((duration, s_curr), s_next), (root_curr, root_next)) in t_s[1..]
+        .iter_mut()
+        .zip(&s[..n - 1])
+        .zip(&s[1..])
+        .zip(roots[..n - 1].iter().zip(&roots[1..]))
+    {
+        let denominator = root_curr + root_next;
+        denominators_valid &= denominator.is_finite() && denominator > 0.0;
+        *duration = 2.0 * (s_next - s_curr) / denominator;
+    }
+    if !denominators_valid {
+        // Reports the first offending interval.
+        check_topp2_time_denominator("s_to_t_topp2", a)?;
+    }
     let mut t_prev = t0;
-    t_s.push(t_prev);
-    for (s_pair, a_pair) in s.windows(2).zip(a.windows(2)) {
-        t_prev += 2.0 * (s_pair[1] - s_pair[0]) / (a_pair[0].sqrt() + a_pair[1].sqrt());
-        t_s.push(t_prev);
+    for t in t_s[1..].iter_mut() {
+        t_prev += *t;
+        *t = t_prev;
     }
     if !t_prev.is_finite() || t_s.iter().any(|value| !value.is_finite()) {
         return Err(CoppError::InvalidInput(
