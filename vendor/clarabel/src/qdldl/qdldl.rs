@@ -1296,6 +1296,16 @@ fn _solve<T: FloatT>(Lp: &[usize], Li: &[usize], Lx: &[T], Dinv: &[T], b: &mut [
 //       strictly lower triangular)
 //   (6) Lj.len() == Li.len() + 1, and the final element of Lj is
 //       u32::MAX, which is not a column index since n < u32::MAX
+//   (7) `segments` partitions the columns 0..n into consecutive ranges,
+//       i.e. the `cols` fields add up to n.   A segment with rows == 0
+//       makes no further promise.  A segment with rows == K > 0 that
+//       starts at column c and has R columns is a "run": K <= RUN_MAX_ROWS,
+//       R >= 1, every one of its columns has exactly K entries, so that
+//       Lp[c + t] == Lp[c] + K * t for t in 0..=R, and every column has
+//       the row indices of the first one, Li[Lp[c] + K * t + k] ==
+//       Li[Lp[c] + k], which are strictly increasing in k.  With (5),
+//       these K rows are all larger than c + R - 1, so none of them is a
+//       column of the run.
 // -------------------------------------
 #[derive(Debug)]
 struct SolvePattern {
@@ -1304,7 +1314,23 @@ struct SolvePattern {
     Li: Vec<u32>,
     Lj: Vec<u32>,
     perm: Vec<u32>,
+    segments: Vec<SolveSegment>,
 }
+
+// A range of consecutive columns of L, see invariant (7) of SolvePattern
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SolveSegment {
+    // number of entries in each column if the segment
+    // is a run of columns with the same rows, otherwise 0
+    rows: u32,
+    // number of columns
+    cols: u32,
+}
+
+// Longest column that is handled as part of a run
+const RUN_MAX_ROWS: usize = 3;
+// Shortest sequence of columns with the same rows that is made a run
+const RUN_MIN_COLS: usize = 4;
 
 impl SolvePattern {
     // Returns None if the structure is malformed or does not fit
@@ -1352,7 +1378,52 @@ impl SolvePattern {
             Li: Li.iter().map(|&v| v as u32).collect(),
             Lj,
             perm: perm.iter().map(|&v| v as u32).collect(),
+            segments: Self::find_segments(Lp, Li),
         })
+    }
+
+    // Splits the columns into segments as described by invariant (7).
+    // Lp and Li must satisfy (1) and (2).
+    fn find_segments(Lp: &[usize], Li: &[usize]) -> Vec<SolveSegment> {
+        let n = Lp.len() - 1;
+        let column = |i: usize| &Li[Lp[i]..Lp[i + 1]];
+
+        let mut segments = Vec::new();
+        // number of columns seen that are not yet part of a segment
+        let mut pending = 0;
+        let mut i = 0;
+        while i < n {
+            let rows = column(i);
+            let mut next = i + 1;
+            if (1..=RUN_MAX_ROWS).contains(&rows.len()) && rows.windows(2).all(|r| r[0] < r[1]) {
+                while next < n && column(next) == rows {
+                    next += 1;
+                }
+            }
+            if next - i >= RUN_MIN_COLS {
+                if pending > 0 {
+                    segments.push(SolveSegment {
+                        rows: 0,
+                        cols: pending as u32,
+                    });
+                    pending = 0;
+                }
+                segments.push(SolveSegment {
+                    rows: rows.len() as u32,
+                    cols: (next - i) as u32,
+                });
+            } else {
+                pending += next - i;
+            }
+            i = next;
+        }
+        if pending > 0 {
+            segments.push(SolveSegment {
+                rows: 0,
+                cols: pending as u32,
+            });
+        }
+        segments
     }
 
     // true if the private copy agrees with the given structure
@@ -1378,26 +1449,93 @@ impl SolvePattern {
     }
 
     // Solves (L+I)x = b, with x replacing b.   Same operations in
-    // the same order as `_lsolve_safe`, written as a single loop over
-    // the entries of L in storage order.   `_lsolve_safe` reads x[i] once
-    // before processing column i, whereas this loop reads it once per entry.
-    // The values read are the same, because column i only writes to
-    // x[Li[j]] with Li[j] > i by invariant (5).
+    // the same order as `_lsolve_safe`.
+    //
+    // Outside of runs this is a single loop over the entries of L in
+    // storage order.   `_lsolve_safe` reads x[i] once before processing
+    // column i, whereas this loop reads it once per entry.  The values read
+    // are the same, because column i only writes to x[Li[j]] with Li[j] > i
+    // by invariant (5).
+    //
+    // The columns of a run all update the same few elements of x.  Those
+    // are held in registers for the duration of the run, which avoids a
+    // dependency through memory from each column to the next.   Each of
+    // them still receives the updates of the columns one by one in column
+    // order, and no column of the run reads or writes them, see (7).
     #[inline]
     fn lsolve<T: FloatT>(&self, Lx: &[T], x: &mut [T]) {
         assert_eq!(x.len(), self.n);
         assert_eq!(Lx.len(), self.Li.len());
 
+        let Lp = self.Lp.as_ptr();
+        let Li = self.Li.as_ptr();
+        let Lj = self.Lj.as_ptr();
+        let Lx = Lx.as_ptr();
         let x = x.as_mut_ptr();
 
-        // Safety: Li[j] < n == x.len() by (3) and Lj[j] < Li[j] by (5).
-        // The zip ends with Li, so it never yields the final element of Lj.
-        // All accesses to x go through the one raw pointer derived
-        // from the exclusive borrow.
+        // Safety: by (7) the segments partition the columns, so that
+        // first + cols <= n at every step and the reads of Lp are in
+        // bounds by (1).  For a run, (7) is the safety requirement of
+        // `lsolve_run`.  Otherwise j ranges over entries of L by (2), with
+        // Li[j] < n == x.len() by (3) and Lj[j] < Li[j] by (5).  All accesses
+        // to x go through the one raw pointer derived from the exclusive
+        // borrow.
         unsafe {
-            for ((&row, &col), &Lxj) in zip(zip(&self.Li, &self.Lj), Lx) {
-                let xr = x.add(row as usize);
-                *xr -= Lxj * *x.add(col as usize);
+            let mut first = 0;
+            for segment in &self.segments {
+                let cols = segment.cols as usize;
+                match segment.rows {
+                    1 => self.lsolve_run::<T, 1>(Lx, x, first, cols),
+                    2 => self.lsolve_run::<T, 2>(Lx, x, first, cols),
+                    3 => self.lsolve_run::<T, 3>(Lx, x, first, cols),
+                    _ => {
+                        let begin = *Lp.add(first) as usize;
+                        let end = *Lp.add(first + cols) as usize;
+                        for j in begin..end {
+                            let xr = x.add(*Li.add(j) as usize);
+                            *xr -= *Lx.add(j) * *x.add(*Lj.add(j) as usize);
+                        }
+                    }
+                }
+                first += cols;
+            }
+        }
+    }
+
+    // The part of `lsolve` for a run of `cols` columns with K entries each,
+    // starting at column `first`.
+    //
+    // Safety: the columns must be a run as described by invariant (7),
+    // Lx must point to as many values as L has entries and x to n values.
+    #[inline(always)]
+    unsafe fn lsolve_run<T: FloatT, const K: usize>(
+        &self,
+        Lx: *const T,
+        x: *mut T,
+        first: usize,
+        cols: usize,
+    ) {
+        const { assert!(K >= 1 && K <= RUN_MAX_ROWS) };
+
+        // Safety: by (7) the run has K * cols entries starting at
+        // Lp[first], and first + cols <= n.  Li[..] < n by (3).
+        unsafe {
+            let begin = *self.Lp.as_ptr().add(first) as usize;
+            let rows = self.Li.as_ptr().add(begin);
+            let Lx = Lx.add(begin);
+
+            let mut acc = [T::zero(); K];
+            for k in 0..K {
+                acc[k] = *x.add(*rows.add(k) as usize);
+            }
+            for t in 0..cols {
+                let xc = *x.add(first + t);
+                for k in 0..K {
+                    acc[k] -= *Lx.add(K * t + k) * xc;
+                }
+            }
+            for k in 0..K {
+                *x.add(*rows.add(k) as usize) = acc[k];
             }
         }
     }
@@ -1433,6 +1571,12 @@ impl SolvePattern {
     // is final at that point, since only entries with larger index are read
     // afterwards.
     //
+    // Many columns have their first entry in the row right below the
+    // diagonal, so that y[i] depends on y[i+1], which was computed
+    // immediately before.  In that case the value is taken from `prev`,
+    // which always holds y[i+1], rather than read back from x.  It is the
+    // same value, without the wait for the store to x that precedes it.
+    //
     // Safety: `emit` must be safe to call for every i < n.
     #[inline(always)]
     unsafe fn dltsolve_with<T: FloatT>(
@@ -1455,45 +1599,128 @@ impl SolvePattern {
         let Dinv = Dinv.as_ptr();
         let x = x.as_mut_ptr();
 
-        // Safety: i < n throughout, so reads of Lp[i], Dinv[i] and x[i] are
-        // in bounds by (1) and the length assertions.  At the top of each
-        // pass l == Lp[i+1], so f <= l <= nnz by (2).  The first three entries
-        // of a column are handled without a loop (most columns of a sparse
-        // factor are that short): each of f, f+1, f+2 is only used after it
-        // has been found to differ from l, i.e. to be < l.  The loop for the
-        // rest starts at j = f + 3 <= l and advances while Lj[j] == i.  By
-        // (5) and (6) that holds exactly for the j < l, and the read of Lj[j]
-        // that ends the loop is at j == l <= nnz < Lj.len().   Every j used
-        // to index Li and Lx is therefore < l <= nnz == Li.len() == Lx.len(),
-        // and Li[j] < n == x.len() by (3).
+        // Safety: by (7) the segments partition the columns, so that
+        // first <= i < last <= n throughout and reads of Lp[i], Lp[last],
+        // Dinv[i] and x[i] are in bounds by (1) and the length assertions.
+        // For a run, (7) is the safety requirement of `dltsolve_run`.
+        //
+        // Otherwise, at the top of each pass l == Lp[i+1], so f <= l <= nnz
+        // by (2).  The first three entries of a column are handled without
+        // a loop (most columns of a sparse factor are that short): each of
+        // f, f+1, f+2 is only used after it has been found to differ from
+        // l, i.e. to be < l.  The loop for the rest starts at j = f + 3 <= l
+        // and advances while Lj[j] == i.  By (5) and (6) that holds exactly
+        // for the j < l, and the read of Lj[j] that ends the loop is at j ==
+        // l <= nnz < Lj.len().   Every j used to index Li and Lx is therefore
+        // < l <= nnz == Li.len() == Lx.len(), and Li[j] < n == x.len() by (3).
         unsafe {
-            let mut l = *Lp.add(n) as usize;
-            for i in (0..n).rev() {
-                let f = *Lp.add(i) as usize;
-                let mut s = T::zero();
-                if f != l {
-                    s += *Lx.add(f) * *x.add(*Li.add(f) as usize);
-                    if f + 1 != l {
-                        s += *Lx.add(f + 1) * *x.add(*Li.add(f + 1) as usize);
-                        if f + 2 != l {
-                            s += *Lx.add(f + 2) * *x.add(*Li.add(f + 2) as usize);
-                            let mut j = f + 3;
-                            while *Lj.add(j) == i as u32 {
-                                s += *Lx.add(j) * *x.add(*Li.add(j) as usize);
-                                j += 1;
+            let mut last = n;
+            // y[last], once a column has been processed.  Not used
+            // before, since no row index is equal to n.
+            let mut prev = T::zero();
+            for segment in self.segments.iter().rev() {
+                let cols = segment.cols as usize;
+                let first = last - cols;
+                match segment.rows {
+                    1 => {
+                        prev = self.dltsolve_run::<T, 1>(Lx, Dinv, x, first, cols, prev, &mut emit)
+                    }
+                    2 => {
+                        prev = self.dltsolve_run::<T, 2>(Lx, Dinv, x, first, cols, prev, &mut emit)
+                    }
+                    3 => {
+                        prev = self.dltsolve_run::<T, 3>(Lx, Dinv, x, first, cols, prev, &mut emit)
+                    }
+                    _ => {
+                        let mut l = *Lp.add(last) as usize;
+                        for i in (first..last).rev() {
+                            let f = *Lp.add(i) as usize;
+                            let mut s = T::zero();
+                            if f != l {
+                                let row = *Li.add(f) as usize;
+                                let xr = if row == i + 1 { prev } else { *x.add(row) };
+                                s += *Lx.add(f) * xr;
+                                if f + 1 != l {
+                                    s += *Lx.add(f + 1) * *x.add(*Li.add(f + 1) as usize);
+                                    if f + 2 != l {
+                                        s += *Lx.add(f + 2) * *x.add(*Li.add(f + 2) as usize);
+                                        let mut j = f + 3;
+                                        while *Lj.add(j) == i as u32 {
+                                            s += *Lx.add(j) * *x.add(*Li.add(j) as usize);
+                                            j += 1;
+                                        }
+                                    }
+                                }
                             }
+                            l = f;
+
+                            let mut xi = *x.add(i);
+                            xi *= *Dinv.add(i);
+                            xi -= s;
+                            *x.add(i) = xi;
+                            emit(i, xi);
+                            prev = xi;
                         }
                     }
                 }
-                l = f;
+                last = first;
+            }
+        }
+    }
+
+    // The part of `dltsolve_with` for a run of `cols` columns with K
+    // entries each, starting at column `first`.   Every column of the run
+    // reads the same K elements of x, which no column of the run writes
+    // by (7), so they are loaded once.   `prev` must be y[first + cols] if
+    // that column exists.  Returns y[first].
+    //
+    // Safety: the columns must be a run as described by invariant (7),
+    // Lx must point to as many values as L has entries, Dinv and x to n
+    // values each, and `emit` must be safe to call for every i < n.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dltsolve_run<T: FloatT, const K: usize>(
+        &self,
+        Lx: *const T,
+        Dinv: *const T,
+        x: *mut T,
+        first: usize,
+        cols: usize,
+        mut prev: T,
+        emit: &mut impl FnMut(usize, T),
+    ) -> T {
+        const { assert!(K >= 1 && K <= RUN_MAX_ROWS) };
+
+        // Safety: by (7) the run has K * cols entries starting at
+        // Lp[first], and first + cols <= n.  Li[..] < n by (3).
+        unsafe {
+            let begin = *self.Lp.as_ptr().add(first) as usize;
+            let rows = self.Li.as_ptr().add(begin);
+            let Lx = Lx.add(begin);
+
+            let mut xr = [T::zero(); K];
+            for k in 0..K {
+                xr[k] = *x.add(*rows.add(k) as usize);
+            }
+            if *rows as usize == first + cols {
+                xr[0] = prev;
+            }
+            for t in (0..cols).rev() {
+                let i = first + t;
+                let mut s = T::zero();
+                for k in 0..K {
+                    s += *Lx.add(K * t + k) * xr[k];
+                }
 
                 let mut xi = *x.add(i);
                 xi *= *Dinv.add(i);
                 xi -= s;
                 *x.add(i) = xi;
                 emit(i, xi);
+                prev = xi;
             }
         }
+        prev
     }
 }
 

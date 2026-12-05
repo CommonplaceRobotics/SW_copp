@@ -431,3 +431,80 @@ fn test_refactor_zero_pivot() {
     factors.refactor().unwrap();
     assert_eq!(factors.D, D);
 }
+
+// The segmented triangular solves must reproduce the generic kernels
+// bit for bit, on a structure that mixes runs of all supported widths
+// with ordinary columns, chained and unchained.
+#[test]
+fn test_solve_pattern_segments_bitwise() {
+    // column -> row indices (strictly lower triangular)
+    let mut cols: Vec<Vec<usize>> = Vec::new();
+    let n = 60;
+    for i in 0..n {
+        let rows: Vec<usize> = match i {
+            // runs with one, two and three rows; the second one
+            // is followed directly by its first row
+            0..=5 => vec![40],
+            6..=12 => vec![13, 50],
+            13 => vec![14, 20, 21, 22, 59],
+            14..=19 => vec![20, 21, 22],
+            // too short to be a run
+            20..=22 => vec![23, 30],
+            // rows not strictly increasing: never a run
+            23..=28 => vec![31, 30],
+            29 => vec![],
+            // long columns
+            30..=35 => (i + 1..n).step_by(3).collect(),
+            36..=45 => vec![46, 47, 58],
+            _ => (i + 1..n).filter(|r| (r + i) % 4 != 1).collect(),
+        };
+        cols.push(rows);
+    }
+    let mut Lp = vec![0usize];
+    let mut Li = Vec::new();
+    for rows in &cols {
+        Li.extend_from_slice(rows);
+        Lp.push(Li.len());
+    }
+    let perm: Vec<usize> = (0..n).map(|i| (i * 7 + 3) % n).collect();
+    let pattern = SolvePattern::new(&Lp, &Li, &perm).unwrap();
+
+    let total: usize = pattern.segments.iter().map(|s| s.cols as usize).sum();
+    assert_eq!(total, n);
+    for k in 1..=3 {
+        assert!(pattern.segments.iter().any(|s| s.rows == k));
+    }
+    assert!(pattern.segments.iter().any(|s| s.rows == 0));
+
+    // deterministic values of mixed sign and magnitude
+    let mut state = 0x2545f4914f6cdd1du64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64 * 4.0 - 2.0
+    };
+    let Lx: Vec<f64> = (0..Li.len()).map(|_| next()).collect();
+    let Dinv: Vec<f64> = (0..n).map(|_| next() + 2.5).collect();
+    let b: Vec<f64> = (0..n).map(|_| next()).collect();
+
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+
+    let mut x_ref = b.clone();
+    _lsolve_safe(&Lp, &Li, &Lx, &mut x_ref);
+    let mut x = b.clone();
+    pattern.lsolve(&Lx, &mut x);
+    assert_eq!(bits(&x), bits(&x_ref));
+
+    _dltsolve_unsafe(&Lp, &Li, &Lx, &Dinv, &mut x_ref);
+    let mut y = x.clone();
+    pattern.dltsolve(&Lx, &Dinv, &mut y);
+    assert_eq!(bits(&y), bits(&x_ref));
+
+    let mut out = vec![0.0; n];
+    pattern.dltsolve_ipermute(&Lx, &Dinv, &mut x, &mut out);
+    assert_eq!(bits(&x), bits(&x_ref));
+    let mut out_ref = vec![0.0; n];
+    ipermute(&mut out_ref, &x_ref, &perm);
+    assert_eq!(bits(&out), bits(&out_ref));
+}
