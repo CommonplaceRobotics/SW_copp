@@ -9,7 +9,10 @@ use super::*;
 // Operations supported on symmetric cones only
 pub trait SymmetricCone<T: FloatT>: JordanAlgebra<T> {
     // Multiplication by the scaling point
+    // NB: only called through SymmetricConeUtils, i.e. for the PSD cone
+    #[cfg_attr(not(feature = "sdp"), allow(dead_code))]
     fn mul_W(&mut self, is_transpose: MatrixShape, y: &mut [T], x: &[T], α: T, β: T);
+    #[cfg_attr(not(feature = "sdp"), allow(dead_code))]
     fn mul_Winv(&mut self, is_transpose: MatrixShape, y: &mut [T], x: &[T], α: T, β: T);
 
     // x = λ \ z
@@ -20,6 +23,7 @@ pub trait SymmetricCone<T: FloatT>: JordanAlgebra<T> {
 }
 
 pub trait JordanAlgebra<T: FloatT> {
+    #[cfg_attr(not(feature = "sdp"), allow(dead_code))]
     fn circ_op(&mut self, x: &mut [T], y: &[T], z: &[T]);
     #[allow(dead_code)] //PJG: inv_circ_op not needed anywhere.  keep for symmetry
     fn inv_circ_op(&mut self, x: &mut [T], y: &[T], z: &[T]);
@@ -29,6 +33,9 @@ pub trait JordanAlgebra<T: FloatT> {
 // Trait with blanket implementation for all symmetric cones
 // Provides functions that are identical across types
 
+// NB: the nonnegative and second order cones implement these operations
+// directly, so this trait is only used by the PSD cone.
+#[cfg_attr(not(feature = "sdp"), allow(dead_code))]
 pub(super) trait SymmetricConeUtils<T: FloatT> {
     fn _combined_ds_shift_symmetric(
         &mut self,

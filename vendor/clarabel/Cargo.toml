@@ -323,6 +323,9 @@ features = [
 ]
 optional = true
 
+[dependencies.rayon]
+version = "1.10"
+
 [dependencies.serde]
 version = "1"
 features = ["derive"]

@@ -92,9 +92,17 @@ where
     }
 
     fn solve(&mut self, _kkt: &CscMatrix<T>, x: &mut [T], b: &mut [T]) {
-        // NB: QDLDL solves in place
-        x.copy_from(b);
-        self.factors.solve(x);
+        // same result as copying b to x and solving
+        // in place, but without the extra copy
+        self.factors.solve_to(x, b);
+    }
+
+    fn permutation(&self) -> Option<&[usize]> {
+        Some(&self.factors.perm)
+    }
+
+    fn solve_permuted(&self, x: &mut [T]) {
+        self.factors.solve_permuted(x);
     }
 
     fn refactor(&mut self, _kkt: &CscMatrix<T>) -> bool {
@@ -103,5 +111,18 @@ where
         //so we ignore the KKT matrix provided by the caller
         self.factors.refactor().unwrap();
         self.factors.Dinv.is_finite()
+    }
+
+    fn map_indices(&self, index: &[usize]) -> Option<Vec<usize>> {
+        Some(self.factors.map_indices(index))
+    }
+
+    fn update_values_mapped(&mut self, mapped: &[usize], values: &[T]) {
+        self.factors.update_values_mapped(mapped, values);
+    }
+
+    fn refactor_reads_kkt(&self) -> bool {
+        // refactor works on the internal permuted copy only
+        false
     }
 }

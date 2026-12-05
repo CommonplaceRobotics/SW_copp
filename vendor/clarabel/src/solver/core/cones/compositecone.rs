@@ -333,8 +333,11 @@ where
             α = T::min(α, ceil);
         }
 
-        // Force asymmetric cones last.
-        α = innerfcn(α, false);
+        // Force asymmetric cones last.  There are none to
+        // visit if all cones are symmetric.
+        if !all_symmetric {
+            α = innerfcn(α, false);
+        }
 
         (α, α)
     }

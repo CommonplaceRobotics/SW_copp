@@ -1,6 +1,6 @@
 #![allow(non_snake_case)]
 
-use crate::algebra::utils::sortperm_by;
+use crate::algebra::utils::{sortperm_by, sortperm_triplets};
 use crate::algebra::{permute, MatrixTriangle, TriangularMatrixChecks};
 use crate::algebra::{Adjoint, MatrixShape, ShapedMatrix, SparseFormatError, Symmetric};
 use num_traits::Num;
@@ -155,13 +155,18 @@ where
 
         let mut p = vec![0; V.len()];
 
-        // use M.rowptr as temporary workspace
-        M.rowval.iter_mut().enumerate().for_each(|(i, p)| *p = i);
-
-        // sort by column, then by row
-        sortperm_by(&mut p, &M.rowval, |&a, &b| {
-            J[a].cmp(&J[b]).then(I[a].cmp(&I[b]))
-        });
+        // sort by column, then by row.  Entries with the same position
+        // keep their input order.  The linear time method produces the
+        // same permutation as the (stable) comparison sort, but is only
+        // applicable if all indices are in bounds and only worthwhile if
+        // the matrix dimensions are not much larger than the entry count
+        // (M.rowval serves as temporary workspace)
+        if !sortperm_triplets(&mut p, &mut M.rowval, &I, &J, m, n) {
+            M.rowval.iter_mut().enumerate().for_each(|(i, p)| *p = i);
+            sortperm_by(&mut p, &M.rowval, |&a, &b| {
+                J[a].cmp(&J[b]).then(I[a].cmp(&I[b]))
+            });
+        }
 
         // map data into the matrix in sorted order
         permute(&mut M.rowval, &I, &p);

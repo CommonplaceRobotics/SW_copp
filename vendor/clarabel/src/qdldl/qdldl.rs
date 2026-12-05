@@ -85,6 +85,10 @@ pub struct QDLDLFactorisation<T = f64> {
     workspace: QDLDLWorkspace<T>,
     /// true if factorisation is symbolic only
     is_symbolic: bool,
+    /// private, validated copy of the solve structure (pattern of L and
+    /// the permutation).  `None` if the dimensions do not fit 32 bit indices,
+    /// in which case the generic solve path is used.
+    solve_pattern: Option<SolvePattern>,
 }
 
 impl<T> QDLDLFactorisation<T>
@@ -120,8 +124,17 @@ where
         // bomb if b is the wrong size
         assert_eq!(b.len(), self.D.len());
 
-        // permute b
         let tmp = &mut self.workspace.fwork;
+
+        if let Some(pattern) = &self.solve_pattern {
+            debug_assert!(pattern.matches(&self.L.colptr, &self.L.rowval, &self.perm));
+            pattern.permute(tmp, b);
+            pattern.lsolve(&self.L.nzval, tmp);
+            pattern.dltsolve_ipermute(&self.L.nzval, &self.Dinv, tmp, b);
+            return;
+        }
+
+        // permute b
         permute(tmp, b, &self.perm);
 
         //solve in place with tmp as permuted RHS
@@ -137,14 +150,112 @@ where
         ipermute(b, tmp, &self.perm);
     }
 
+    /// Solves Ax = b using LDL factors for A, writing the solution to x
+    /// and leaving b untouched.   Produces exactly the same values as
+    /// copying b to x and then calling [`solve`](crate::qdldl::QDLDLFactorisation::solve) on x.
+    pub fn solve_to(&mut self, x: &mut [T], b: &[T]) {
+        // bomb if logical factorisation only
+        assert!(!self.is_symbolic);
+
+        // bomb if x or b is the wrong size
+        assert_eq!(b.len(), self.D.len());
+        assert_eq!(x.len(), self.D.len());
+
+        let tmp = &mut self.workspace.fwork;
+
+        if let Some(pattern) = &self.solve_pattern {
+            debug_assert!(pattern.matches(&self.L.colptr, &self.L.rowval, &self.perm));
+            pattern.permute(tmp, b);
+            pattern.lsolve(&self.L.nzval, tmp);
+            pattern.dltsolve_ipermute(&self.L.nzval, &self.Dinv, tmp, x);
+            return;
+        }
+
+        permute(tmp, b, &self.perm);
+        _solve(
+            &self.L.colptr,
+            &self.L.rowval,
+            &self.L.nzval,
+            &self.Dinv,
+            tmp,
+        );
+        ipermute(x, tmp, &self.perm);
+    }
+
+    /// Solves Ax = b in the coordinates of the permuted matrix, in place.
+    /// On entry x must hold the permuted right hand side, i.e. `b[perm[i]]`
+    /// in position i.   On exit it holds the permuted solution.  Produces
+    /// exactly the values that [`solve`](crate::qdldl::QDLDLFactorisation::solve)
+    /// computes before applying its inverse permutation.
+    pub fn solve_permuted(&self, x: &mut [T]) {
+        // bomb if logical factorisation only
+        assert!(!self.is_symbolic);
+
+        // bomb if x is the wrong size
+        assert_eq!(x.len(), self.D.len());
+
+        if let Some(pattern) = &self.solve_pattern {
+            debug_assert!(pattern.matches(&self.L.colptr, &self.L.rowval, &self.perm));
+            pattern.lsolve(&self.L.nzval, x);
+            pattern.dltsolve(&self.L.nzval, &self.Dinv, x);
+            return;
+        }
+
+        _solve(&self.L.colptr, &self.L.rowval, &self.L.nzval, &self.Dinv, x);
+    }
+
     /// Update a subset of the values of the matrix to be (re)factored.  See [`refactor`](crate::qdldl::QDLDLFactorisation::refactor)
     ///
     pub fn update_values(&mut self, indices: &[usize], values: &[T]) {
         let nzval = &mut self.workspace.triuA.nzval; // post perm internal data
         let AtoPAPt = &self.workspace.AtoPAPt; //mapping from input matrix entries to triuA
 
-        for (i, &idx) in indices.iter().enumerate() {
-            nzval[AtoPAPt[idx]] = values[i];
+        if self.workspace.AtoPAPt_in_bounds {
+            // one value is required for every index
+            for (&idx, &value) in zip(indices, values) {
+                let target = AtoPAPt[idx];
+                // Safety: every element of AtoPAPt was checked to be a
+                // valid index into triuA.nzval when the workspace was
+                // constructed (AtoPAPt_in_bounds), and neither vector
+                // has been resized or had its indices modified since.
+                unsafe {
+                    *nzval.get_unchecked_mut(target) = value;
+                }
+            }
+            // one value is required for every index: with too few values
+            // the leading entries are written before the panic, as in the
+            // checked loop below
+            if values.len() < indices.len() {
+                let _ = values[values.len()];
+            }
+        } else {
+            for (i, &idx) in indices.iter().enumerate() {
+                nzval[AtoPAPt[idx]] = values[i];
+            }
+        }
+    }
+
+    /// Translates indices into the entries of the input matrix into indices
+    /// for [`update_values_mapped`](crate::qdldl::QDLDLFactorisation::update_values_mapped).
+    ///
+    pub fn map_indices(&self, indices: &[usize]) -> Vec<usize> {
+        let AtoPAPt = &self.workspace.AtoPAPt;
+        indices.iter().map(|&idx| AtoPAPt[idx]).collect()
+    }
+
+    /// Same as [`update_values`](crate::qdldl::QDLDLFactorisation::update_values), but for
+    /// indices that have been translated by [`map_indices`](crate::qdldl::QDLDLFactorisation::map_indices)
+    /// beforehand.  Avoids one indirection per entry when the same entries are updated repeatedly.
+    ///
+    pub fn update_values_mapped(&mut self, mapped: &[usize], values: &[T]) {
+        let nzval = &mut self.workspace.triuA.nzval; // post perm internal data
+
+        // one value is required for every index
+        for (&idx, &value) in zip(mapped, values) {
+            nzval[idx] = value;
+        }
+        if values.len() < mapped.len() {
+            let _ = values[values.len()];
         }
     }
 
@@ -196,6 +307,7 @@ where
             &mut self.Dinv,
             &mut self.workspace,
             self.is_symbolic,
+            false,
         )
     }
 
@@ -244,7 +356,7 @@ fn _qdldl_new<T: FloatT>(
         iperm = _invperm(&_perm)?;
         perm = _perm;
     } else {
-        (perm, iperm, _) = get_amd_ordering(Ain, opts.amd_dense_scale);
+        (perm, iperm) = get_amd_ordering_cached(Ain, opts.amd_dense_scale);
     }
 
     //permute to (another) upper triangular matrix and store the
@@ -281,7 +393,22 @@ fn _qdldl_new<T: FloatT>(
     let mut Dinv = vec![T::zero(); n];
 
     // factor the matrix into A = LDL^T
-    _factor(&mut L, &mut D, &mut Dinv, &mut workspace, opts.logical)?;
+    // This first pass also records the row-wise elimination pattern of L,
+    // which later numerical refactorisations reuse.
+    _factor(
+        &mut L,
+        &mut D,
+        &mut Dinv,
+        &mut workspace,
+        opts.logical,
+        true,
+    )?;
+
+    // The sparsity pattern of L is fully determined by the (immutable)
+    // pattern of the permuted matrix and its elimination tree, and all of
+    // it has been written by the factorisation above.  Take a private,
+    // validated copy of it for use in the triangular solves.
+    let solve_pattern = SolvePattern::new(&L.colptr, &L.rowval, &perm);
 
     Ok(QDLDLFactorisation {
         perm,
@@ -291,6 +418,7 @@ fn _qdldl_new<T: FloatT>(
         Dinv,
         workspace,
         is_symbolic: opts.logical,
+        solve_pattern,
     })
 }
 
@@ -302,6 +430,15 @@ struct QDLDLWorkspace<T> {
     iwork: Vec<usize>,
     bwork: Vec<bool>,
     fwork: Vec<T>,
+
+    // Workspace reserved for `_refactor_numeric`.  It is all zeros
+    // whenever that function is not running, so it never needs to
+    // be cleared (`fwork` is also used as scratch space by `solve`).
+    ywork: Vec<T>,
+
+    // true if every element of AtoPAPt is a valid index into
+    // triuA.nzval.  Neither of them changes after construction.
+    AtoPAPt_in_bounds: bool,
 
     // number of positive values in D
     positive_inertia: usize,
@@ -325,6 +462,105 @@ struct QDLDLWorkspace<T> {
 
     // number of regularized entries in D
     regularize_count: usize,
+
+    // row-wise elimination pattern of L recorded by the first
+    // factorisation.  `None` until then, or if the problem is too
+    // large for the compact index type.
+    pattern: Option<FactorPattern>,
+}
+
+// Symbolic result of the factorisation, stored row by row.
+//
+// For a fixed sparsity pattern of the (permuted) input matrix, every call
+// to `_factor_inner` visits the same columns in the same order for each
+// row k and writes the new entry of L to the same position.  Recording
+// this once allows numerical refactorisations to skip the elimination
+// tree traversal and all of the marker bookkeeping while performing
+// exactly the same floating point operations in exactly the same order.
+//
+// All indices are private copies, so that the unchecked accesses in
+// `_refactor_numeric` do not depend on any publicly writable field.
+#[derive(Debug)]
+struct FactorPattern {
+    // matrix dimension
+    n: usize,
+    // number of nonzeros in L
+    nnzL: usize,
+    // number of nonzeros in the (permuted) matrix A
+    nnzA: usize,
+    // rowptr[k]..rowptr[k+1] indexes the entries of row k in `rows`
+    rowptr: Vec<u32>,
+    // entries of each row of L in elimination order
+    rows: Vec<RowEntry>,
+    // row indices of the columns of L, i.e. a copy of L.rowval
+    Li: Vec<u32>,
+    // Aptr[k]..Aptr[k+1] indexes the off-diagonal entries of column k
+    // of the (permuted) matrix A in `Aoff`, in storage order
+    Aptr: Vec<u32>,
+    Aoff: Vec<OffDiagEntry>,
+    // position in A.nzval of the diagonal entry of each column of A,
+    // or NO_DIAGONAL if the column has none
+    Adiag: Vec<u32>,
+}
+
+const NO_DIAGONAL: u32 = u32::MAX;
+
+// An entry of the (permuted) matrix A above its diagonal
+#[derive(Debug, Clone, Copy)]
+struct OffDiagEntry {
+    // position of this entry in A.nzval
+    pos: u32,
+    // row of this entry
+    row: u32,
+}
+
+// One entry of L at position (k,col), where k is the row that owns the entry
+#[derive(Debug, Clone, Copy)]
+struct RowEntry {
+    // column of this entry
+    col: u32,
+    // first position of column `col` in L, i.e. L.colptr[col]
+    first: u32,
+    // position of this entry in L.rowval / L.nzval
+    pos: u32,
+}
+
+impl FactorPattern {
+    // Checks every index once, so that `_refactor_numeric` can rely on:
+    //   * n > 0 and nnzA > 0
+    //   * rowptr has n+1 monotone entries, the last one equal to rows.len()
+    //   * every row entry e has e.col < n and e.first <= e.pos < nnzL
+    //   * Li.len() == nnzL and every element of Li is < n
+    //   * Aptr has n+1 monotone entries, the last one equal to Aoff.len()
+    //   * every entry a of Aoff has a.pos < nnzA and a.row < n
+    //   * Adiag.len() == n and every element is either NO_DIAGONAL or < nnzA
+    fn is_valid(&self) -> bool {
+        let (n, nnzL, nnzA) = (self.n, self.nnzL, self.nnzA);
+        let monotone = |p: &[u32]| p.windows(2).all(|w| w[0] <= w[1]);
+        n > 0
+            && nnzA > 0
+            && self.rowptr.len() == n + 1
+            && monotone(&self.rowptr)
+            && self.rowptr[n] as usize == self.rows.len()
+            && self
+                .rows
+                .iter()
+                .all(|e| (e.col as usize) < n && e.first <= e.pos && (e.pos as usize) < nnzL)
+            && self.Li.len() == nnzL
+            && self.Li.iter().all(|&i| (i as usize) < n)
+            && self.Aptr.len() == n + 1
+            && monotone(&self.Aptr)
+            && self.Aptr[n] as usize == self.Aoff.len()
+            && self
+                .Aoff
+                .iter()
+                .all(|a| (a.pos as usize) < nnzA && (a.row as usize) < n)
+            && self.Adiag.len() == n
+            && self
+                .Adiag
+                .iter()
+                .all(|&d| d == NO_DIAGONAL || (d as usize) < nnzA)
+    }
 }
 
 impl<T> QDLDLWorkspace<T>
@@ -344,6 +580,8 @@ where
         let mut iwork = vec![0; triuA.ncols() * 3];
         let bwork = vec![false; triuA.ncols()];
         let fwork = vec![T::zero(); triuA.ncols()];
+        let ywork = vec![T::zero(); triuA.ncols()];
+        let AtoPAPt_in_bounds = AtoPAPt.iter().all(|&i| i < triuA.nzval.len());
 
         // compute elimination tree using QDLDL converted code
         _etree(
@@ -367,6 +605,8 @@ where
             iwork,
             bwork,
             fwork,
+            ywork,
+            AtoPAPt_in_bounds,
             positive_inertia,
             triuA,
             AtoPAPt,
@@ -375,6 +615,7 @@ where
             regularize_eps,
             regularize_delta,
             regularize_count,
+            pattern: None,
         })
     }
 }
@@ -385,6 +626,7 @@ fn _factor<T: FloatT>(
     Dinv: &mut [T],
     workspace: &mut QDLDLWorkspace<T>,
     logical: bool,
+    record_pattern: bool,
 ) -> Result<(), QDLDLError> {
     if logical {
         L.nzval.fill(T::one());
@@ -394,6 +636,42 @@ fn _factor<T: FloatT>(
 
     // factor using QDLDL C style converted code
     let A = &workspace.triuA;
+
+    // Numerical refactorisation with a known pattern.  The pattern is
+    // only used if the publicly accessible containers still have the
+    // dimensions that it was recorded for.
+    if !logical && !record_pattern {
+        if let Some(pattern) = &workspace.pattern {
+            if A.nzval.len() == pattern.nnzA
+                && L.nzval.len() == pattern.nnzL
+                && D.len() == pattern.n
+                && Dinv.len() == pattern.n
+                && workspace.ywork.len() == pattern.n
+                && workspace.Dsigns.len() == pattern.n
+            {
+                workspace.positive_inertia = _refactor_numeric(
+                    pattern,
+                    &A.nzval,
+                    &mut L.nzval,
+                    D,
+                    Dinv,
+                    &mut workspace.ywork,
+                    &workspace.Dsigns,
+                    workspace.regularize_enable,
+                    workspace.regularize_eps,
+                    workspace.regularize_delta,
+                    &mut workspace.regularize_count,
+                )?;
+                return Ok(());
+            }
+        }
+    }
+
+    let mut recorder = if record_pattern {
+        PatternRecorder::new(A.n, L.rowval.len(), A.rowval.len())
+    } else {
+        None
+    };
 
     let pos_d_count = _factor_inner(
         A.n,
@@ -416,11 +694,238 @@ fn _factor<T: FloatT>(
         workspace.regularize_eps,
         workspace.regularize_delta,
         &mut workspace.regularize_count,
+        recorder.as_mut(),
     )?;
 
     workspace.positive_inertia = pos_d_count;
 
+    if record_pattern {
+        workspace.pattern = recorder.and_then(|r| r.finish(&L.rowval, &A.colptr, &A.rowval));
+    }
+
     Ok(())
+}
+
+// Collects the row-wise elimination pattern while `_factor_inner` runs
+struct PatternRecorder {
+    n: usize,
+    rowptr: Vec<u32>,
+    rows: Vec<RowEntry>,
+}
+
+impl PatternRecorder {
+    // returns None if the indices do not fit into the compact index type
+    fn new(n: usize, nnzL: usize, nnzA: usize) -> Option<Self> {
+        let limit = u32::MAX as usize;
+        if n == 0 || n >= limit || nnzL >= limit || nnzA >= limit {
+            return None;
+        }
+        let mut rowptr = Vec::with_capacity(n + 1);
+        // row 0 of L is empty
+        rowptr.push(0);
+        rowptr.push(0);
+        Some(Self {
+            n,
+            rowptr,
+            rows: Vec::with_capacity(nnzL),
+        })
+    }
+
+    #[inline(always)]
+    fn push(&mut self, col: usize, first: usize, pos: usize) {
+        self.rows.push(RowEntry {
+            col: col as u32,
+            first: first as u32,
+            pos: pos as u32,
+        });
+    }
+
+    #[inline(always)]
+    fn end_row(&mut self) {
+        self.rowptr.push(self.rows.len() as u32);
+    }
+
+    fn finish(self, Li: &[usize], Ap: &[usize], Ai: &[usize]) -> Option<FactorPattern> {
+        let n = self.n;
+        if Ap.len() != n + 1 || Ap[n] != Ai.len() || Ap.windows(2).any(|c| c[0] > c[1]) {
+            return None;
+        }
+
+        // Split the columns of A the way `_factor_inner` reads them:
+        // an entry on the diagonal sets D[k], where the last one wins
+        // if there are several, and every other entry is scattered.
+        // For the first column, only the very first entry of A is used.
+        let mut Aptr = Vec::with_capacity(n + 1);
+        let mut Aoff = Vec::with_capacity(Ai.len());
+        let mut Adiag = vec![NO_DIAGONAL; n];
+        Aptr.push(0);
+        Aptr.push(0);
+        Adiag[0] = 0;
+        for k in 1..n {
+            for pos in Ap[k]..Ap[k + 1] {
+                let row = Ai[pos];
+                if row == k {
+                    Adiag[k] = pos as u32;
+                } else {
+                    Aoff.push(OffDiagEntry {
+                        pos: pos as u32,
+                        row: row as u32,
+                    });
+                }
+            }
+            Aptr.push(Aoff.len() as u32);
+        }
+
+        // all values are bounded by n, nnzL or nnzA, which fit in u32
+        let pattern = FactorPattern {
+            n,
+            nnzL: Li.len(),
+            nnzA: Ai.len(),
+            rowptr: self.rowptr,
+            rows: self.rows,
+            Li: Li.iter().map(|&i| i as u32).collect(),
+            Aptr,
+            Aoff,
+            Adiag,
+        };
+        // only keep a pattern for which every index has been verified
+        pattern.is_valid().then_some(pattern)
+    }
+}
+
+// Numerical factorisation for a pattern recorded by a previous call to
+// `_factor_inner` on a matrix with the same sparsity structure.  Performs
+// the same floating point operations in the same order as `_factor_inner`
+// with `logical_factor == false`.
+//
+// `y_vals` must be all zeros on entry and is all zeros again on return
+// (also on an error return).  Row k only writes to entries of `y_vals`
+// whose index is a column in the pattern of row k of L: these are the
+// rows of the off-diagonal entries of column k of A, and the rows < k of
+// the columns of L that are visited, all of which lie on the elimination
+// tree paths that make up row k.  Each of them is reset to zero when its
+// column is processed, before the row is finished.
+#[allow(clippy::too_many_arguments)]
+fn _refactor_numeric<T: FloatT>(
+    pattern: &FactorPattern,
+    Ax: &[T],
+    Lx: &mut [T],
+    D: &mut [T],
+    Dinv: &mut [T],
+    y_vals: &mut [T],
+    Dsigns: &[i8],
+    regularize_enable: bool,
+    regularize_eps: T,
+    regularize_delta: T,
+    regularize_count: &mut usize,
+) -> Result<usize, QDLDLError> {
+    let n = pattern.n;
+
+    // The unchecked accesses below rely on these dimensions and on the
+    // index bounds established once by `FactorPattern::is_valid`.
+    assert!(n > 0);
+    assert!(Ax.len() == pattern.nnzA);
+    assert!(Lx.len() == pattern.nnzL);
+    assert!(D.len() == n && Dinv.len() == n && y_vals.len() == n && Dsigns.len() == n);
+    assert!(pattern.rowptr.len() == n + 1 && pattern.Aptr.len() == n + 1);
+    assert!(pattern.Adiag.len() == n);
+
+    *regularize_count = 0;
+    let mut positiveValuesInD = 0;
+
+    debug_assert!(y_vals.iter().all(|y| y.is_zero()));
+
+    let rows = &pattern.rows[..];
+    let Li = &pattern.Li[..];
+    let Aptr = &pattern.Aptr[..];
+    let Aoff = &pattern.Aoff[..];
+    let Adiag = &pattern.Adiag[..];
+    let rowptr = &pattern.rowptr[..];
+
+    for k in 0..n {
+        // Safety: k < n, and all slices indexed with k have length n
+        // (D, Dinv, Dsigns, Adiag) or n + 1 (Aptr, rowptr), as asserted
+        // above.  An element of Adiag other than NO_DIAGONAL is < nnzA
+        // == Ax.len().  Aptr is monotone with Aptr[n] == Aoff.len(), so
+        // that i < Aoff.len().  Every entry of Aoff has pos < nnzA ==
+        // Ax.len() and row < n == y_vals.len().   rowptr is monotone
+        // with rowptr[n] == rows.len(), so that e < rows.len().  Every
+        // row entry has col < n and first <= pos < nnzL == Lx.len() ==
+        // Li.len(), so that j < Lx.len() and j < Li.len(), and every
+        // element of Li is < n == y_vals.len().
+        unsafe {
+            // D[k] is accumulated locally and stored once.  It starts from
+            // the diagonal entry of column k of A, or from zero if there
+            // is no such entry.
+            let diag_pos = *Adiag.get_unchecked(k);
+            let mut Dk = if diag_pos == NO_DIAGONAL {
+                T::zero()
+            } else {
+                *Ax.get_unchecked(diag_pos as usize)
+            };
+
+            // scatter the off-diagonal part of column k of A
+            let a_first = *Aptr.get_unchecked(k) as usize;
+            let a_last = *Aptr.get_unchecked(k + 1) as usize;
+            for i in a_first..a_last {
+                let a = *Aoff.get_unchecked(i);
+                *y_vals.get_unchecked_mut(a.row as usize) = *Ax.get_unchecked(a.pos as usize);
+            }
+
+            // eliminate along row k of L
+            let r_first = *rowptr.get_unchecked(k) as usize;
+            let r_last = *rowptr.get_unchecked(k + 1) as usize;
+            for e in r_first..r_last {
+                let entry = *rows.get_unchecked(e);
+                let cidx = entry.col as usize;
+                let pos = entry.pos as usize;
+                let y_vals_cidx = *y_vals.get_unchecked(cidx);
+
+                for j in (entry.first as usize)..pos {
+                    let Lij = *Li.get_unchecked(j) as usize;
+                    *y_vals.get_unchecked_mut(Lij) -= *Lx.get_unchecked(j) * y_vals_cidx;
+                }
+
+                // Now I have the cidx^th element of y = L\b.
+                // so compute the corresponding element of
+                // this row of L and put it into the right place
+                let Lx_pos = y_vals_cidx * *Dinv.get_unchecked(cidx);
+                *Lx.get_unchecked_mut(pos) = Lx_pos;
+                Dk -= y_vals_cidx * Lx_pos;
+
+                // reset the y_vals back to zero once I'm done with it
+                *y_vals.get_unchecked_mut(cidx) = T::zero();
+            }
+
+            // apply dynamic regularization
+            if regularize_enable {
+                let sign = T::from_i8(*Dsigns.get_unchecked(k)).unwrap();
+                if Dk * sign < regularize_eps {
+                    Dk = regularize_delta * sign;
+                    *regularize_count += 1;
+                }
+            }
+            *D.get_unchecked_mut(k) = Dk;
+
+            // Maintain a count of the positive entries
+            // in D.  If we hit a zero, we can't factor
+            // this matrix, so abort
+            if Dk.is_zero() {
+                // `_factor_inner` clears all of D up front, so the
+                // entries that have not been reached are zero there
+                D[k + 1..].fill(T::zero());
+                return Err(QDLDLError::ZeroPivot);
+            }
+            if Dk > T::zero() {
+                positiveValuesInD += 1;
+            }
+
+            // compute the inverse of the diagonal
+            *Dinv.get_unchecked_mut(k) = T::recip(Dk);
+        }
+    }
+
+    Ok(positiveValuesInD)
 }
 
 const QDLDL_UNKNOWN: usize = usize::MAX;
@@ -487,6 +992,7 @@ fn _factor_inner<T: FloatT>(
     regularize_eps: T,
     regularize_delta: T,
     regularize_count: &mut usize,
+    mut recorder: Option<&mut PatternRecorder>,
 ) -> Result<usize, QDLDLError> {
     *regularize_count = 0;
     let mut positiveValuesInD = 0;
@@ -633,6 +1139,9 @@ fn _factor_inner<T: FloatT>(
             // record which row it went into
             Li[tmp_idx] = k;
             next_colspace[cidx] += 1;
+            if let Some(recorder) = recorder.as_deref_mut() {
+                recorder.push(cidx, Lp[cidx], tmp_idx);
+            }
 
             // reset the y_vals and indices back to zero and QDLDL_UNUSED
             // once I'm done with them
@@ -662,6 +1171,10 @@ fn _factor_inner<T: FloatT>(
 
             // compute the inverse of the diagonal
             Dinv[k] = T::recip(D[k]);
+        }
+
+        if let Some(recorder) = recorder.as_deref_mut() {
+            recorder.end_row();
         }
     } //end for k
 
@@ -765,6 +1278,223 @@ fn _solve<T: FloatT>(Lp: &[usize], Li: &[usize], Lx: &[T], Dinv: &[T], b: &mut [
     // in separate passes for reference
     //zip(b.iter_mut(), Dinv).for_each(|(b, d)| *b *= *d);
     //_ltsolve_unsafe(Lp, Li, Lx, b);
+}
+
+// -------------------------------------
+// Structure of the triangular solves (pattern of L plus permutation),
+// held privately with 32 bit indices so that the solve kernels can
+// use unchecked indexing soundly and with a smaller memory footprint.
+//
+// Invariants, established by `SolvePattern::new` and never changed
+// afterwards (all fields are private and there are no mutating methods):
+//   (1) Lp.len() == n + 1
+//   (2) Lp[0] == 0, Lp is nondecreasing and Lp[n] == Li.len()
+//   (3) Li[j] < n for every j
+//   (4) perm.len() == n and perm[i] < n for every i
+//   (5) for every column i and every j in Lp[i]..Lp[i+1], Lj[j] == i
+//       and Li[j] > i (i.e. Lj is the column index of entry j, and L is
+//       strictly lower triangular)
+//   (6) Lj.len() == Li.len() + 1, and the final element of Lj is
+//       u32::MAX, which is not a column index since n < u32::MAX
+// -------------------------------------
+#[derive(Debug)]
+struct SolvePattern {
+    n: usize,
+    Lp: Vec<u32>,
+    Li: Vec<u32>,
+    Lj: Vec<u32>,
+    perm: Vec<u32>,
+}
+
+impl SolvePattern {
+    // Returns None if the structure is malformed or does not fit
+    // into 32 bit indices.  Callers then use the generic solve path.
+    fn new(Lp: &[usize], Li: &[usize], perm: &[usize]) -> Option<Self> {
+        let n = perm.len();
+        let nnz = Li.len();
+
+        if Lp.len() != n + 1 || n >= u32::MAX as usize || nnz >= u32::MAX as usize {
+            return None;
+        }
+        if Lp[0] != 0 || Lp[n] != nnz || !Lp.windows(2).all(|c| c[0] <= c[1]) {
+            return None;
+        }
+        if !Li.iter().all(|&i| i < n) || !perm.iter().all(|&i| i < n) {
+            return None;
+        }
+
+        // The fused inverse permutation writes in a different order than
+        // the generic path, which is only equivalent for a bijection.
+        let mut seen = vec![false; n];
+        for &p in perm {
+            if std::mem::replace(&mut seen[p], true) {
+                return None;
+            }
+        }
+
+        // column index of every entry, checking strict lower triangularity
+        let mut Lj = Vec::with_capacity(nnz + 1);
+        for i in 0..n {
+            for &row in &Li[Lp[i]..Lp[i + 1]] {
+                if row <= i {
+                    return None;
+                }
+                Lj.push(i as u32);
+            }
+        }
+        // terminator for loops that scan Lj for the end of a column
+        Lj.push(u32::MAX);
+
+        // all values are known to be < u32::MAX here
+        Some(Self {
+            n,
+            Lp: Lp.iter().map(|&v| v as u32).collect(),
+            Li: Li.iter().map(|&v| v as u32).collect(),
+            Lj,
+            perm: perm.iter().map(|&v| v as u32).collect(),
+        })
+    }
+
+    // true if the private copy agrees with the given structure
+    // (used in debug assertions only)
+    fn matches(&self, Lp: &[usize], Li: &[usize], perm: &[usize]) -> bool {
+        Lp.len() == self.Lp.len()
+            && Li.len() == self.Li.len()
+            && perm.len() == self.perm.len()
+            && zip(Lp, &self.Lp).all(|(&a, &b)| a == b as usize)
+            && zip(Li, &self.Li).all(|(&a, &b)| a == b as usize)
+            && zip(perm, &self.perm).all(|(&a, &b)| a == b as usize)
+    }
+
+    // x[i] = b[perm[i]]
+    #[inline]
+    fn permute<T: Copy>(&self, x: &mut [T], b: &[T]) {
+        assert_eq!(x.len(), self.n);
+        assert_eq!(b.len(), self.n);
+        // Safety: perm[i] < n == b.len() by invariant (4)
+        unsafe {
+            zip(x, &self.perm).for_each(|(x, &p)| *x = *b.get_unchecked(p as usize));
+        }
+    }
+
+    // Solves (L+I)x = b, with x replacing b.   Same operations in
+    // the same order as `_lsolve_safe`, written as a single loop over
+    // the entries of L in storage order.   `_lsolve_safe` reads x[i] once
+    // before processing column i, whereas this loop reads it once per entry.
+    // The values read are the same, because column i only writes to
+    // x[Li[j]] with Li[j] > i by invariant (5).
+    #[inline]
+    fn lsolve<T: FloatT>(&self, Lx: &[T], x: &mut [T]) {
+        assert_eq!(x.len(), self.n);
+        assert_eq!(Lx.len(), self.Li.len());
+
+        let x = x.as_mut_ptr();
+
+        // Safety: Li[j] < n == x.len() by (3) and Lj[j] < Li[j] by (5).
+        // The zip ends with Li, so it never yields the final element of Lj.
+        // All accesses to x go through the one raw pointer derived
+        // from the exclusive borrow.
+        unsafe {
+            for ((&row, &col), &Lxj) in zip(zip(&self.Li, &self.Lj), Lx) {
+                let xr = x.add(row as usize);
+                *xr -= Lxj * *x.add(col as usize);
+            }
+        }
+    }
+
+    // Solves D(L+I)'y = x, with y replacing x.  Same operations in the
+    // same order as `_dltsolve_unsafe`.
+    #[inline]
+    fn dltsolve<T: FloatT>(&self, Lx: &[T], Dinv: &[T], x: &mut [T]) {
+        // Safety: the closure does not access memory
+        unsafe { self.dltsolve_with(Lx, Dinv, x, |_, _| {}) }
+    }
+
+    // Solves D(L+I)'y = x, with y replacing x, and additionally scatters
+    // the solution to out[perm[i]] = y[i].
+    #[inline]
+    fn dltsolve_ipermute<T: FloatT>(&self, Lx: &[T], Dinv: &[T], x: &mut [T], out: &mut [T]) {
+        assert_eq!(out.len(), self.n);
+        let perm = self.perm.as_ptr();
+        let out = out.as_mut_ptr();
+
+        // Safety: the closure is called with i < n only, so the read of
+        // perm[i] is in bounds, and perm[i] < n == out.len() by (4).   out
+        // is a distinct exclusive borrow, so it does not overlap x.
+        unsafe {
+            self.dltsolve_with(Lx, Dinv, x, |i, xi| {
+                *out.add(*perm.add(i) as usize) = xi;
+            })
+        }
+    }
+
+    // Common kernel for the functions above.  Calls emit(i, y[i]) for every
+    // i < n (in decreasing order) once y[i] has been computed.  Each y[i]
+    // is final at that point, since only entries with larger index are read
+    // afterwards.
+    //
+    // Safety: `emit` must be safe to call for every i < n.
+    #[inline(always)]
+    unsafe fn dltsolve_with<T: FloatT>(
+        &self,
+        Lx: &[T],
+        Dinv: &[T],
+        x: &mut [T],
+        mut emit: impl FnMut(usize, T),
+    ) {
+        let n = self.n;
+        assert_eq!(x.len(), n);
+        assert_eq!(Dinv.len(), n);
+        assert_eq!(Lx.len(), self.Li.len());
+        debug_assert_eq!(self.Lj.len(), self.Li.len() + 1);
+
+        let Lp = self.Lp.as_ptr();
+        let Li = self.Li.as_ptr();
+        let Lj = self.Lj.as_ptr();
+        let Lx = Lx.as_ptr();
+        let Dinv = Dinv.as_ptr();
+        let x = x.as_mut_ptr();
+
+        // Safety: i < n throughout, so reads of Lp[i], Dinv[i] and x[i] are
+        // in bounds by (1) and the length assertions.  At the top of each
+        // pass l == Lp[i+1], so f <= l <= nnz by (2).  The first three entries
+        // of a column are handled without a loop (most columns of a sparse
+        // factor are that short): each of f, f+1, f+2 is only used after it
+        // has been found to differ from l, i.e. to be < l.  The loop for the
+        // rest starts at j = f + 3 <= l and advances while Lj[j] == i.  By
+        // (5) and (6) that holds exactly for the j < l, and the read of Lj[j]
+        // that ends the loop is at j == l <= nnz < Lj.len().   Every j used
+        // to index Li and Lx is therefore < l <= nnz == Li.len() == Lx.len(),
+        // and Li[j] < n == x.len() by (3).
+        unsafe {
+            let mut l = *Lp.add(n) as usize;
+            for i in (0..n).rev() {
+                let f = *Lp.add(i) as usize;
+                let mut s = T::zero();
+                if f != l {
+                    s += *Lx.add(f) * *x.add(*Li.add(f) as usize);
+                    if f + 1 != l {
+                        s += *Lx.add(f + 1) * *x.add(*Li.add(f + 1) as usize);
+                        if f + 2 != l {
+                            s += *Lx.add(f + 2) * *x.add(*Li.add(f + 2) as usize);
+                            let mut j = f + 3;
+                            while *Lj.add(j) == i as u32 {
+                                s += *Lx.add(j) * *x.add(*Li.add(j) as usize);
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+                l = f;
+
+                let mut xi = *x.add(i);
+                xi *= *Dinv.add(i);
+                xi -= s;
+                *x.add(i) = xi;
+                emit(i, xi);
+            }
+        }
+    }
 }
 
 // Construct an inverse permutation from a permutation
@@ -914,6 +1644,70 @@ pub(crate) fn get_amd_ordering<T: FloatT>(
     control.dense *= amd_dense_scale; //increase the default value
     let (perm, iperm, info) = amd::order(A.nrows(), &A.colptr, &A.rowval, &control).unwrap();
     (perm, iperm, info)
+}
+
+// The inputs and the result of the most recent AMD ordering
+struct AmdCacheEntry {
+    n: usize,
+    amd_dense_scale: u64, //bit pattern
+    colptr: Vec<usize>,
+    rowval: Vec<usize>,
+    perm: Vec<usize>,
+    iperm: Vec<usize>,
+}
+
+// Patterns with more index entries than this are not remembered
+const AMD_CACHE_MAX_ENTRIES: usize = 1 << 20;
+
+thread_local! {
+    static AMD_CACHE: std::cell::RefCell<Option<AmdCacheEntry>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// Same as `get_amd_ordering` without the AMD statistics, but remembers
+// the most recent ordering computed on the calling thread.  The ordering
+// is a deterministic function of the matrix dimension, its sparsity
+// pattern and the dense scale parameter only, so it is reused if and
+// only if all of these are identical to those of the previous call.
+// Applications that solve a sequence of problems with the same structure
+// then only pay for the ordering once.
+pub(crate) fn get_amd_ordering_cached<T: FloatT>(
+    A: &CscMatrix<T>,
+    amd_dense_scale: f64,
+) -> (Vec<usize>, Vec<usize>) {
+    let n = A.nrows();
+    let scale_bits = amd_dense_scale.to_bits();
+
+    // `try_with`: during thread teardown the cache may already be gone,
+    // and the ordering is then simply computed.
+    let cached = AMD_CACHE.try_with(|cache| {
+        cache.borrow().as_ref().and_then(|entry| {
+            let is_same = entry.n == n
+                && entry.amd_dense_scale == scale_bits
+                && entry.colptr == A.colptr
+                && entry.rowval == A.rowval;
+            is_same.then(|| (entry.perm.clone(), entry.iperm.clone()))
+        })
+    });
+    if let Ok(Some(result)) = cached {
+        return result;
+    }
+
+    let (perm, iperm, _) = get_amd_ordering(A, amd_dense_scale);
+
+    if A.colptr.len() + A.rowval.len() <= AMD_CACHE_MAX_ENTRIES {
+        let entry = AmdCacheEntry {
+            n,
+            amd_dense_scale: scale_bits,
+            colptr: A.colptr.clone(),
+            rowval: A.rowval.clone(),
+            perm: perm.clone(),
+            iperm: iperm.clone(),
+        };
+        let _ = AMD_CACHE.try_with(|cache| *cache.borrow_mut() = Some(entry));
+    }
+
+    (perm, iperm)
 }
 
 //configure tests of internals

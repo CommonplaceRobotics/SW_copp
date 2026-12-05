@@ -69,8 +69,8 @@ where
     fn update(&mut self, variables: &DefaultVariables<T>, data: &DefaultProblemData<T>) {
         // various products used multiple times
         let qx = data.q.dot(&variables.x);
-        let bz = data.b.dot(&variables.z);
-        let sz = variables.s.dot(&variables.z);
+        // same values as data.b.dot(&variables.z) and variables.s.dot(&variables.z)
+        let (bz, sz) = dot2(&data.b, &variables.z, &variables.s, &variables.z);
 
         //Px = P*x, P treated as symmetric
         let symP = data.P.sym_up();
@@ -83,13 +83,16 @@ where
 
         //Same as:
         //rx_inf .= -data.A'* variables.z
-        let At = data.A.t();
-        At.gemv(&mut self.rx_inf, &variables.z, -T::one(), T::zero());
-
-        //Same as:  residuals.rz_inf .=  data.A * variables.x + variables.s
+        //residuals.rz_inf .=  data.A * variables.x + variables.s
+        //with both products computed in a single pass over A
         self.rz_inf.copy_from(&variables.s);
-        let A = &data.A;
-        A.gemv(&mut self.rz_inf, &variables.x, T::one(), T::one());
+        csc_gemv_N_and_neg_T(
+            &data.A,
+            &mut self.rz_inf,
+            &variables.x,
+            &mut self.rx_inf,
+            &variables.z,
+        );
 
         //complete the residuals
         //rx = rx_inf - Px - qτ

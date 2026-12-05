@@ -142,15 +142,25 @@ where
         // variables norms, undoing the equilibration.  Do not unscale
         // by τ yet because the infeasibility residuals are ratios of
         // terms that have no affine parts anyway
-        let mut normx = variables.x.norm_scaled(d);
-        let mut normz = variables.z.norm_scaled(e) * cinv;
-        let mut norms = variables.s.norm_scaled(einv);
+        // All scaled norms needed below.  They are evaluated in pairs of
+        // equal length vectors (see norm_scaled2), which gives the same
+        // values as separate calls to norm_scaled.
+        let (norm_x_d, norm_rx_inf_dinv) =
+            norm_scaled2(&variables.x, d, &residuals.rx_inf, dinv);
+        let (norm_Px_dinv, norm_rx_dinv) = norm_scaled2(&residuals.Px, dinv, &residuals.rx, dinv);
+        let (norm_z_e, norm_s_einv) = norm_scaled2(&variables.z, e, &variables.s, einv);
+        let (norm_rz_inf_einv, norm_rz_einv) =
+            norm_scaled2(&residuals.rz_inf, einv, &residuals.rz, einv);
+
+        let mut normx = norm_x_d;
+        let mut normz = norm_z_e * cinv;
+        let mut norms = norm_s_einv;
 
         // primal and dual infeasibility residuals.
-        self.res_primal_inf = (residuals.rx_inf.norm_scaled(dinv) * cinv) / T::max(T::one(), normz);
+        self.res_primal_inf = (norm_rx_inf_dinv * cinv) / T::max(T::one(), normz);
         self.res_dual_inf = T::max(
-            residuals.Px.norm_scaled(dinv) / T::max(T::one(), normx),
-            residuals.rz_inf.norm_scaled(einv) / T::max(T::one(), normx + norms),
+            norm_Px_dinv / T::max(T::one(), normx),
+            norm_rz_inf_einv / T::max(T::one(), normx + norms),
         );
 
         // now back out the τ scaling so we can normalize the unscaled primal / dual errors
@@ -160,9 +170,9 @@ where
 
         // primal and dual relative residuals.
         self.res_primal =
-            residuals.rz.norm_scaled(einv) * τinv / T::max(T::one(), normb + normx + norms);
+            norm_rz_einv * τinv / T::max(T::one(), normb + normx + norms);
         self.res_dual =
-            residuals.rx.norm_scaled(dinv) * τinv * cinv / T::max(T::one(), normq + normx + normz);
+            norm_rx_dinv * τinv * cinv / T::max(T::one(), normq + normx + normz);
 
         // absolute and relative gaps
         self.gap_abs = T::abs(self.cost_primal - self.cost_dual);

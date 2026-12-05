@@ -124,7 +124,12 @@ pub struct DefaultSettings<T: FloatT> {
     pub min_terminate_step_length: T,
 
     ///maximum solver threads for multithreaded KKT solvers
-    ///choosing 0 lets the solver choose for itself
+    ///choosing 0 lets the solver choose for itself.
+    ///With the QDLDL solver, a value of 2 or more allows independent
+    ///KKT solves of large problems to run on a second thread of the global
+    ///rayon pool; 0 and 1 keep the solver on the calling thread.  This
+    ///does not change the computed result as long as the calling thread
+    ///uses the default floating-point environment.
     #[builder(default = "0")]
     pub max_threads: u32,
 

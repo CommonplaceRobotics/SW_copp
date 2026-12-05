@@ -131,6 +131,7 @@ where
         }
     }
 
+    #[inline]
     fn update_scaling(
         &mut self,
         s: &[T],
@@ -138,154 +139,78 @@ where
         _μ: T,
         _scaling_strategy: ScalingStrategy,
     ) -> bool {
-        let two: T = (2.0).as_T();
-        let half: T = (0.5).as_T();
-
-        //first calculate the scaled vector w
-        let zscale = _sqrt_soc_residual(z);
-        let sscale = _sqrt_soc_residual(s);
-
-        //Fail if either s or z is not an interior point
-        if zscale.is_zero() || sscale.is_zero() {
-            return false;
+        let (w, λ) = (&mut self.w[..], &mut self.λ[..]);
+        let (η, sparse_data) = (&mut self.η, &mut self.sparse_data);
+        // Both branches run the same code.  See `_all_dim3`.
+        if _all_dim3(&[s.len(), z.len(), w.len(), λ.len()]) {
+            _soc_update_scaling::<3, T>(w, λ, η, sparse_data, s, z)
+        } else {
+            _soc_update_scaling::<0, T>(w, λ, η, sparse_data, s, z)
         }
-
-        //the leading scalar term for W^TW
-        self.η = T::sqrt(sscale / zscale);
-
-        // construct w and normalize
-        let w = &mut self.w;
-        w.copy_from(s);
-        w.scale(sscale.recip());
-        w[0] += z[0] / zscale;
-        w[1..].axpby(-zscale.recip(), &z[1..], T::one());
-
-        let wscale = _sqrt_soc_residual(w);
-        // Fail if w is not an interior point
-        if wscale.is_zero() {
-            return false;
-        }
-        w.scale(wscale.recip());
-
-        // try to force badly scaled w to come out normalized
-        let w1sq = w[1..].sumsq();
-        w[0] = T::sqrt(T::one() + w1sq);
-
-        //Compute the scaling point λ.   Should satisfy λ = Wz = W^{-T}s
-        let γ = half * wscale;
-        self.λ[0] = γ;
-        self.λ[1..].waxpby(
-            (γ + z[0] / zscale) / sscale,
-            &s[1..],
-            (γ + s[0] / sscale) / zscale,
-            &z[1..],
-        );
-        self.λ[1..].scale(T::recip(s[0] / sscale + z[0] / zscale + two * γ));
-        self.λ.scale(T::sqrt(sscale * zscale));
-
-        // Populate sparse expansion terms if allocated
-        if let Some(sparse_data) = &mut self.sparse_data {
-            //various intermediate calcs for u,v,d,η
-            let α = two * w[0];
-
-            //Scalar d is the upper LH corner of the diagonal
-            //term in the rank-2 update form of W^TW
-            let wsq = w[0] * w[0] + w1sq;
-            let wsqinv = wsq.recip();
-            sparse_data.d = half * wsqinv;
-
-            //the vectors for the rank two update
-            //representation of W^TW
-            let u0 = T::sqrt(wsq - sparse_data.d);
-            let u1 = α / u0;
-            let v0 = T::zero();
-            let v1 = T::sqrt(two * (two + wsqinv) / (two * wsq - wsqinv));
-
-            sparse_data.u[0] = u0;
-            sparse_data.u[1..].axpby(u1, &self.w[1..], T::zero());
-            sparse_data.v[0] = v0;
-            sparse_data.v[1..].axpby(v1, &self.w[1..], T::zero());
-        }
-
-        true
     }
 
     fn Hs_is_diagonal(&self) -> bool {
         self.is_sparse_expandable()
     }
 
+    #[inline]
     fn get_Hs(&self, Hsblock: &mut [T]) {
-        if let Some(sparse_data) = &self.sparse_data {
-            // For sparse form, we are returning here the diagonal D block
-            // from the sparse representation of W^TW, but not the
-            // extra two entries at the bottom right of the block.
-            Hsblock.fill(self.η * self.η);
-            Hsblock[0] *= sparse_data.d;
+        let (w, η, sparse_data) = (&self.w[..], self.η, &self.sparse_data);
+        // Both branches run the same code.  See `_all_dim3`.
+        if self.dim == 3 && w.len() == 3 && Hsblock.len() == 6 {
+            _soc_get_Hs::<3, 6, T>(Hsblock, w, η, sparse_data, 3)
         } else {
-            // for dense form, we return H = \eta^2 (2*ww^T - J), where
-            // J = diag(1,-I).  We are packing into dense triu form
-
-            // 2 * w[0]^2 - 1., avoiding bad cancellations
-            Hsblock[0] =
-                (T::SQRT_2() * self.w[0] - T::one()) * (T::SQRT_2() * self.w[0] + T::one());
-
-            let mut hidx = 1;
-            let two: T = (2.).as_T();
-
-            for col in 1..self.dim {
-                let wcol = self.w[col];
-                for row in 0..=col {
-                    Hsblock[hidx] = two * self.w[row] * wcol;
-                    hidx += 1
-                }
-                //go back to add the offset term from J
-                Hsblock[hidx - 1] += T::one()
-            }
-            Hsblock.scale(self.η * self.η);
+            _soc_get_Hs::<0, 0, T>(Hsblock, w, η, sparse_data, self.dim)
         }
     }
 
+    #[inline]
     fn mul_Hs(&mut self, y: &mut [T], x: &[T], _work: &mut [T]) {
         //self.mul_W(MatrixShape::N, work, x, T::one(), T::zero()); // work = Wx
         //self.mul_W(MatrixShape::T, y, work, T::one(), T::zero()); // y = c Wᵀwork = W^TWx
-        let c = self.w.dot(x) * (2.).as_T();
-        y.copy_from(x);
-        y[0] = -x[0];
-        y.axpby(c, &self.w, T::one());
-        y.scale(self.η * self.η);
-    }
-
-    fn affine_ds(&self, ds: &mut [T], _s: &[T]) {
-        _circ_op(ds, &self.λ, &self.λ);
-    }
-
-    fn combined_ds_shift(&mut self, shift: &mut [T], step_z: &mut [T], step_s: &mut [T], σμ: T) {
-        self._combined_ds_shift_symmetric(shift, step_z, step_s, σμ);
-    }
-
-    fn Δs_from_Δz_offset(&mut self, out: &mut [T], ds: &[T], _work: &mut [T], z: &[T]) {
-        // out = Wᵀ(λ \ ds).  Below is equivalent,
-        // but appears to be a little more stable
-
-        let resz = _soc_residual(z);
-
-        let λ1ds1 = self.λ[1..].dot(&ds[1..]);
-        let w1ds1 = self.w[1..].dot(&ds[1..]);
-
-        out.scalarop_from(|zi| -zi, z);
-        out[0] = z[0];
-
-        let c = self.λ[0] * ds[0] - λ1ds1;
-        out.scale(c / resz);
-
-        out[0] += self.η * w1ds1;
-        for (outi, &dsi, &wi) in izip!(out[1..].iter_mut(), &ds[1..], &self.w[1..]) {
-            *outi += self.η * (dsi + w1ds1 / (T::one() + self.w[0]) * wi);
+        let (w, η) = (&self.w[..], self.η);
+        // Both branches run the same code.  See `_all_dim3`.
+        if _all_dim3(&[y.len(), x.len(), w.len()]) {
+            _soc_mul_Hs::<3, T>(y, x, w, η)
+        } else {
+            _soc_mul_Hs::<0, T>(y, x, w, η)
         }
-
-        out.scale(self.λ[0].recip());
     }
 
+    #[inline]
+    fn affine_ds(&self, ds: &mut [T], _s: &[T]) {
+        let λ = &self.λ[..];
+        // Both branches run the same code.  See `_all_dim3`.
+        if _all_dim3(&[ds.len(), λ.len()]) {
+            _circ_op(_fix_mut::<3, T>(ds), _fix::<3, T>(λ), _fix::<3, T>(λ));
+        } else {
+            _circ_op(ds, λ, λ);
+        }
+    }
+
+    #[inline]
+    fn combined_ds_shift(&mut self, shift: &mut [T], step_z: &mut [T], step_s: &mut [T], σμ: T) {
+        let (w, η) = (&self.w[..], self.η);
+        // Both branches run the same code.  See `_all_dim3`.
+        if _all_dim3(&[shift.len(), step_z.len(), step_s.len(), w.len()]) {
+            _soc_combined_ds_shift::<3, T>(shift, step_z, step_s, σμ, w, η);
+        } else {
+            _soc_combined_ds_shift::<0, T>(shift, step_z, step_s, σμ, w, η);
+        }
+    }
+
+    #[inline]
+    fn Δs_from_Δz_offset(&mut self, out: &mut [T], ds: &[T], _work: &mut [T], z: &[T]) {
+        let (w, λ, η) = (&self.w[..], &self.λ[..], self.η);
+        // Both branches run the same code.  See `_all_dim3`.
+        if _all_dim3(&[out.len(), ds.len(), z.len(), w.len(), λ.len()]) {
+            _soc_Δs_from_Δz_offset::<3, T>(out, ds, z, w, λ, η);
+        } else {
+            _soc_Δs_from_Δz_offset::<0, T>(out, ds, z, w, λ, η);
+        }
+    }
+
+    #[inline]
     fn step_length(
         &mut self,
         dz: &[T],
@@ -295,10 +220,18 @@ where
         _settings: &CoreSettings<T>,
         αmax: T,
     ) -> (T, T) {
-        let αz = _step_length_soc_component(z, dz, αmax);
-        let αs = _step_length_soc_component(s, ds, αmax);
-
-        (αz, αs)
+        // Both branches run the same code.  See `_all_dim3`.
+        if _all_dim3(&[dz.len(), ds.len(), z.len(), s.len()]) {
+            let (z, dz) = (_fix::<3, T>(z), _fix::<3, T>(dz));
+            let (s, ds) = (_fix::<3, T>(s), _fix::<3, T>(ds));
+            let αz = _step_length_soc_component(z, dz, αmax);
+            let αs = _step_length_soc_component(s, ds, αmax);
+            (αz, αs)
+        } else {
+            let αz = _step_length_soc_component(z, dz, αmax);
+            let αs = _step_length_soc_component(s, ds, αmax);
+            (αz, αs)
+        }
     }
 
     fn compute_barrier(&mut self, z: &[T], s: &[T], dz: &[T], ds: &[T], α: T) -> T {
@@ -353,10 +286,265 @@ where
     }
 }
 
+// ---------------------------------------------
+// Specialization for cones of dimension 3
+// ---------------------------------------------
+
+// Several methods of this cone branch on `_all_dim3` and then call the
+// same `#[inline(always)]` function in both branches, once with the const
+// parameter N = 3 and once with N = 0 (meaning "length not known at compile
+// time").  The functions pass every slice through `_fix` / `_fix_mut`,
+// which for N = 3 re-slice it to the constant length 3.  The compiler can
+// then unroll the vector loops and drop the bounds checks, while the
+// sequence of floating point operations (and therefore the result) is
+// exactly that of the general N = 0 instance.
+#[inline(always)]
+fn _all_dim3(lens: &[usize]) -> bool {
+    lens.iter().all(|&len| len == 3)
+}
+
+// Identity for N = 0.  For N > 0 the caller has checked x.len() == N, so
+// this is also the identity, but the result has a compile time length.
+#[inline(always)]
+fn _fix<const N: usize, T>(x: &[T]) -> &[T] {
+    if N == 0 {
+        x
+    } else {
+        debug_assert_eq!(x.len(), N);
+        &x[..N]
+    }
+}
+
+#[inline(always)]
+fn _fix_mut<const N: usize, T>(x: &mut [T]) -> &mut [T] {
+    if N == 0 {
+        x
+    } else {
+        debug_assert_eq!(x.len(), N);
+        &mut x[..N]
+    }
+}
+
+#[inline(always)]
+fn _soc_update_scaling<const N: usize, T>(
+    w: &mut [T],
+    λ: &mut [T],
+    η: &mut T,
+    sparse_data: &mut Option<SecondOrderConeSparseData<T>>,
+    s: &[T],
+    z: &[T],
+) -> bool
+where
+    T: FloatT,
+{
+    let (w, λ) = (_fix_mut::<N, T>(w), _fix_mut::<N, T>(λ));
+    let (s, z) = (_fix::<N, T>(s), _fix::<N, T>(z));
+
+    let two: T = (2.0).as_T();
+    let half: T = (0.5).as_T();
+
+    //first calculate the scaled vector w
+    let zscale = _sqrt_soc_residual(z);
+    let sscale = _sqrt_soc_residual(s);
+
+    //Fail if either s or z is not an interior point
+    if zscale.is_zero() || sscale.is_zero() {
+        return false;
+    }
+
+    //the leading scalar term for W^TW
+    *η = T::sqrt(sscale / zscale);
+
+    // construct w and normalize
+    w.copy_from(s);
+    w.scale(sscale.recip());
+    w[0] += z[0] / zscale;
+    w[1..].axpby(-zscale.recip(), &z[1..], T::one());
+
+    let wscale = _sqrt_soc_residual(w);
+    // Fail if w is not an interior point
+    if wscale.is_zero() {
+        return false;
+    }
+    w.scale(wscale.recip());
+
+    // try to force badly scaled w to come out normalized
+    let w1sq = w[1..].sumsq();
+    w[0] = T::sqrt(T::one() + w1sq);
+
+    //Compute the scaling point λ.   Should satisfy λ = Wz = W^{-T}s
+    let γ = half * wscale;
+    λ[0] = γ;
+    λ[1..].waxpby(
+        (γ + z[0] / zscale) / sscale,
+        &s[1..],
+        (γ + s[0] / sscale) / zscale,
+        &z[1..],
+    );
+    λ[1..].scale(T::recip(s[0] / sscale + z[0] / zscale + two * γ));
+    λ.scale(T::sqrt(sscale * zscale));
+
+    // Populate sparse expansion terms if allocated
+    if let Some(sparse_data) = sparse_data {
+        //various intermediate calcs for u,v,d,η
+        let α = two * w[0];
+
+        //Scalar d is the upper LH corner of the diagonal
+        //term in the rank-2 update form of W^TW
+        let wsq = w[0] * w[0] + w1sq;
+        let wsqinv = wsq.recip();
+        sparse_data.d = half * wsqinv;
+
+        //the vectors for the rank two update
+        //representation of W^TW
+        let u0 = T::sqrt(wsq - sparse_data.d);
+        let u1 = α / u0;
+        let v0 = T::zero();
+        let v1 = T::sqrt(two * (two + wsqinv) / (two * wsq - wsqinv));
+
+        sparse_data.u[0] = u0;
+        sparse_data.u[1..].axpby(u1, &w[1..], T::zero());
+        sparse_data.v[0] = v0;
+        sparse_data.v[1..].axpby(v1, &w[1..], T::zero());
+    }
+
+    true
+}
+
+#[inline(always)]
+fn _soc_get_Hs<const N: usize, const NH: usize, T>(
+    Hsblock: &mut [T],
+    w: &[T],
+    η: T,
+    sparse_data: &Option<SecondOrderConeSparseData<T>>,
+    dim: usize,
+) where
+    T: FloatT,
+{
+    let (Hsblock, w) = (_fix_mut::<NH, T>(Hsblock), _fix::<N, T>(w));
+
+    if let Some(sparse_data) = sparse_data {
+        // For sparse form, we are returning here the diagonal D block
+        // from the sparse representation of W^TW, but not the
+        // extra two entries at the bottom right of the block.
+        Hsblock.fill(η * η);
+        Hsblock[0] *= sparse_data.d;
+    } else {
+        // for dense form, we return H = \eta^2 (2*ww^T - J), where
+        // J = diag(1,-I).  We are packing into dense triu form
+
+        // 2 * w[0]^2 - 1., avoiding bad cancellations
+        Hsblock[0] =
+            (T::SQRT_2() * w[0] - T::one()) * (T::SQRT_2() * w[0] + T::one());
+
+        let mut hidx = 1;
+        let two: T = (2.).as_T();
+
+        for col in 1..dim {
+            let wcol = w[col];
+            for row in 0..=col {
+                Hsblock[hidx] = two * w[row] * wcol;
+                hidx += 1
+            }
+            //go back to add the offset term from J
+            Hsblock[hidx - 1] += T::one()
+        }
+        Hsblock.scale(η * η);
+    }
+}
+
+#[inline(always)]
+fn _soc_mul_Hs<const N: usize, T>(y: &mut [T], x: &[T], w: &[T], η: T)
+where
+    T: FloatT,
+{
+    let (y, x, w) = (_fix_mut::<N, T>(y), _fix::<N, T>(x), _fix::<N, T>(w));
+
+    let c = w.dot(x) * (2.).as_T();
+    y.copy_from(x);
+    y[0] = -x[0];
+    y.axpby(c, w, T::one());
+    y.scale(η * η);
+}
+
+// Same sequence of operations as the blanket implementation
+// SymmetricConeUtils::_combined_ds_shift_symmetric, written out for this
+// cone (mul_W, mul_Winv, circ_op and scaled_unit_shift replaced by the
+// functions they forward to) so that it can be inlined.
+#[inline(always)]
+fn _soc_combined_ds_shift<const N: usize, T>(
+    shift: &mut [T],
+    step_z: &mut [T],
+    step_s: &mut [T],
+    σμ: T,
+    w: &[T],
+    η: T,
+) where
+    T: FloatT,
+{
+    let (shift, w) = (_fix_mut::<N, T>(shift), _fix::<N, T>(w));
+    let (step_z, step_s) = (_fix_mut::<N, T>(step_z), _fix_mut::<N, T>(step_s));
+
+    // shift vector used as workspace for a few steps
+    let tmp = shift;
+
+    //Δz <- WΔz
+    tmp.copy_from(step_z);
+    _soc_mul_W_inner(step_z, tmp, T::one(), T::zero(), w, η);
+
+    //Δs <- W⁻¹Δs
+    tmp.copy_from(step_s);
+    _soc_mul_Winv_inner(step_s, tmp, T::one(), T::zero(), w, η);
+
+    //shift = W⁻¹Δs ∘ WΔz - σμe
+    let shift = tmp;
+    _circ_op(shift, step_s, step_z);
+
+    // scaled_unit_shift(shift, -σμ, _)
+    shift[0] += -σμ;
+}
+
+#[inline(always)]
+fn _soc_Δs_from_Δz_offset<const N: usize, T>(
+    out: &mut [T],
+    ds: &[T],
+    z: &[T],
+    w: &[T],
+    λ: &[T],
+    η: T,
+) where
+    T: FloatT,
+{
+    let (out, ds, z) = (_fix_mut::<N, T>(out), _fix::<N, T>(ds), _fix::<N, T>(z));
+    let (w, λ) = (_fix::<N, T>(w), _fix::<N, T>(λ));
+
+    // out = Wᵀ(λ \ ds).  Below is equivalent,
+    // but appears to be a little more stable
+
+    let resz = _soc_residual(z);
+
+    let λ1ds1 = λ[1..].dot(&ds[1..]);
+    let w1ds1 = w[1..].dot(&ds[1..]);
+
+    out.scalarop_from(|zi| -zi, z);
+    out[0] = z[0];
+
+    let c = λ[0] * ds[0] - λ1ds1;
+    out.scale(c / resz);
+
+    out[0] += η * w1ds1;
+    for (outi, &dsi, &wi) in izip!(out[1..].iter_mut(), &ds[1..], &w[1..]) {
+        *outi += η * (dsi + w1ds1 / (T::one() + w[0]) * wi);
+    }
+
+    out.scale(λ[0].recip());
+}
+
 // circ ops don't use self for this cone, so put the actual
 // implementations outside so that they can be called by
 // other functions with entering borrow check hell
 
+#[inline(always)]
 fn _circ_op<T>(x: &mut [T], y: &[T], z: &[T])
 where
     T: FloatT,
@@ -385,6 +573,7 @@ where
 // internal operations for second order cones
 // ---------------------------------------------
 
+#[inline(always)]
 fn _soc_residual<T>(z: &[T]) -> T
 where
     T: FloatT,
@@ -393,6 +582,7 @@ where
     (z[0] - z1norm) * (z[0] + z1norm)
 }
 
+#[inline(always)]
 fn _sqrt_soc_residual<T>(z: &[T]) -> T
 where
     T: FloatT,
@@ -418,6 +608,7 @@ where
 
 // find the maximum step length α≥0 so that
 // x + αy stays in the SOC
+#[inline(always)]
 fn _step_length_soc_component<T>(x: &[T], y: &[T], αmax: T) -> T
 where
     T: FloatT,
@@ -501,6 +692,7 @@ where
 // Could also have been done using std::mem::take
 
 #[allow(non_snake_case)]
+#[inline(always)]
 fn _soc_mul_W_inner<T>(y: &mut [T], x: &[T], α: T, β: T, w: &[T], η: T)
 where
     T: FloatT,
@@ -515,6 +707,7 @@ where
     y[1..].axpby(α * η, &x[1..], T::one());
 }
 
+#[inline(always)]
 fn _soc_mul_Winv_inner<T>(y: &mut [T], x: &[T], α: T, β: T, w: &[T], η: T)
 where
     T: FloatT,

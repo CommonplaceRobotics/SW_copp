@@ -26,6 +26,7 @@ pub use matrix_traits::*;
 pub(crate) use matrix_types::*;
 pub(crate) use scalarmath::*;
 pub(crate) use utils::*;
+pub(crate) use vecmath::{dot2, norm_scaled2};
 
 // matrix implementations
 mod csc;

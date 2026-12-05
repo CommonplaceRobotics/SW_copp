@@ -82,6 +82,69 @@ where
     p.sort_by(|&i, &j| f(&v[i], &v[j]));
 }
 
+// Computes the permutation `p` that sorts the triplet indices (I,J) by
+// column J, then by row I, with ties left in their original order.  This
+// is the unique result of a stable sort with that ordering, so it is the
+// same permutation that `sortperm_by` produces with the comparison
+// `J[a].cmp(&J[b]).then(I[a].cmp(&I[b]))`.
+//
+// Uses two stable counting sort passes (by row, then by column) instead
+// of a comparison sort.  `work` is scratch space with the same length as
+// `p`.  Returns false without a usable result in `p` if the method is not
+// applicable, i.e. if some index is out of bounds for an (m,n) matrix or
+// if the dimensions are large relative to the number of entries.
+#[allow(non_snake_case)]
+pub(crate) fn sortperm_triplets(
+    p: &mut [usize],
+    work: &mut [usize],
+    I: &[usize],
+    J: &[usize],
+    m: usize,
+    n: usize,
+) -> bool {
+    let nnz = p.len();
+    assert_eq!(work.len(), nnz);
+    assert_eq!(I.len(), nnz);
+    assert_eq!(J.len(), nnz);
+
+    // counting is not worthwhile for very sparse index ranges
+    if m.max(n) / 4 > nnz {
+        return false;
+    }
+    if I.iter().any(|&i| i >= m) || J.iter().any(|&j| j >= n) {
+        return false;
+    }
+
+    let mut next = vec![0usize; m.max(n) + 1];
+
+    // pass 1 : work = entry indices in stable order of their rows
+    for &i in I {
+        next[i + 1] += 1;
+    }
+    for i in 0..m {
+        next[i + 1] += next[i];
+    }
+    for (k, &i) in I.iter().enumerate() {
+        work[next[i]] = k;
+        next[i] += 1;
+    }
+
+    // pass 2 : p = work in stable order of their columns
+    next[..=n].fill(0);
+    for &j in J {
+        next[j + 1] += 1;
+    }
+    for j in 0..n {
+        next[j + 1] += next[j];
+    }
+    for &k in work.iter() {
+        let j = J[k];
+        p[next[j]] = k;
+        next[j] += 1;
+    }
+    true
+}
+
 // PJG: maybe should be a vector trait, but T needs to admit
 // non-float types (e.g. usize).  Would require partition of the
 // vector math traits into those that require FloatT and those
@@ -158,4 +221,37 @@ fn test_sortperm_by() {
     for i in 0..v.len() {
         assert_eq!(p[i], ptarg[i]);
     }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn test_sortperm_triplets() {
+    // repeated positions must keep their input order, as with the
+    // stable comparison sort
+    let (m, n) = (7, 5);
+    let nnz = 200;
+    let mut state = 12345_u64;
+    let mut next = |k: usize| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((state >> 33) as usize) % k
+    };
+    let I: Vec<usize> = (0..nnz).map(|_| next(m)).collect();
+    let J: Vec<usize> = (0..nnz).map(|_| next(n)).collect();
+
+    let mut p = vec![0usize; nnz];
+    let mut work = vec![0usize; nnz];
+    assert!(sortperm_triplets(&mut p, &mut work, &I, &J, m, n));
+
+    let mut pref = vec![0usize; nnz];
+    let idx: Vec<usize> = (0..nnz).collect();
+    sortperm_by(&mut pref, &idx, |&a, &b| {
+        J[a].cmp(&J[b]).then(I[a].cmp(&I[b]))
+    });
+    assert_eq!(p, pref);
+
+    // out of bounds indices are left to the caller
+    assert!(!sortperm_triplets(&mut p, &mut work, &I, &J, m - 1, n));
+    assert!(!sortperm_triplets(&mut p, &mut work, &I, &J, m, n - 1));
 }

@@ -115,8 +115,30 @@ where
     }
 
     fn combined_ds_shift(&mut self, dz: &mut [T], step_z: &mut [T], step_s: &mut [T], σμ: T) {
-        //PJG: could be done faster for nonnegatives?
-        self._combined_ds_shift_symmetric(dz, step_z, step_s, σμ);
+        // Single pass version of _combined_ds_shift_symmetric for this
+        // cone.  All of its steps are elementwise, so they are applied
+        // here one element at a time with the same expressions:
+        //   Δz <- WΔz        via mul_W(.., α = 1, β = 0)
+        //   Δs <- W⁻¹Δs      via mul_Winv(.., α = 1, β = 0)
+        //   shift = Δs ∘ Δz, followed by the translation by -σμ
+        // The α and β terms are kept as written in mul_W / mul_Winv
+        // since β⋅y is not a no-op for non-finite y.
+        let shift = dz;
+        let w = &self.w[..];
+        assert_eq!(shift.len(), step_z.len());
+        assert_eq!(shift.len(), step_s.len());
+        assert_eq!(shift.len(), w.len());
+        let (α, β) = (T::one(), T::zero());
+        let c = -σμ;
+
+        for (shifti, (zi, (si, &wi))) in
+            zip(shift, zip(step_z.iter_mut(), zip(step_s.iter_mut(), w)))
+        {
+            let (xz, xs) = (*zi, *si);
+            *zi = α * (xz * wi) + β * xz;
+            *si = α * (xs / wi) + β * xs;
+            *shifti = (*si) * (*zi) + c;
+        }
     }
 
     fn Δs_from_Δz_offset(&mut self, out: &mut [T], ds: &[T], _work: &mut [T], z: &[T]) {
@@ -141,12 +163,43 @@ where
         let mut αz = αmax;
         let mut αs = αmax;
 
-        for i in 0..z.len() {
-            if dz[i] < T::zero() {
-                αz = T::min(αz, -z[i] / dz[i]);
+        // Fast, branch free version of the reference loop below.  An
+        // element that does not restrict the step contributes +∞ instead
+        // of being skipped.  As long as αz and αs are not NaN (they start
+        // at αmax, and the minimum of a number and anything is a number),
+        // min(α, +∞) returns α unchanged, so every update leaves the same
+        // value as the reference loop.
+        //
+        // The fast version is abandoned in favour of the reference loop if
+        // αmax is NaN, or if some step ratio is ±0 : the minimum of two
+        // zeros of opposite sign is the only case in which the result of
+        // `min` could depend on how the loop is compiled.
+        let mut use_reference = αmax.is_nan();
+
+        if !use_reference {
+            let mut any_zero = false;
+            for (((&zi, &dzi), &si), &dsi) in z.iter().zip(dz).zip(s).zip(ds) {
+                let qz = -zi / dzi;
+                let qs = -si / dsi;
+                let qz = if dzi < T::zero() { qz } else { T::infinity() };
+                let qs = if dsi < T::zero() { qs } else { T::infinity() };
+                any_zero |= (qz == T::zero()) | (qs == T::zero());
+                αz = T::min(αz, qz);
+                αs = T::min(αs, qs);
             }
-            if ds[i] < T::zero() {
-                αs = T::min(αs, -s[i] / ds[i]);
+            use_reference = any_zero;
+        }
+
+        if use_reference {
+            αz = αmax;
+            αs = αmax;
+            for i in 0..z.len() {
+                if dz[i] < T::zero() {
+                    αz = T::min(αz, -z[i] / dz[i]);
+                }
+                if ds[i] < T::zero() {
+                    αs = T::min(αs, -s[i] / ds[i]);
+                }
             }
         }
         (αz, αs)

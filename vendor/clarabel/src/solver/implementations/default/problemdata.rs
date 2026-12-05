@@ -1,5 +1,5 @@
 #![allow(non_snake_case)]
-use itertools::izip;
+use std::iter::zip;
 
 use super::*;
 use crate::algebra::*;
@@ -251,30 +251,53 @@ where
         let scale_min = settings.equilibrate_min_scaling;
         let scale_max = settings.equilibrate_max_scaling;
 
+        // all of the variable (constraint) sized vectors have the
+        // same length, so they can be processed together elementwise
+        assert!(dwork.len() == d.len() && q.len() == d.len());
+        assert!(ework.len() == e.len() && b.len() == e.len());
+
+        // If the storage of A is consistent, then its row and column
+        // norms for the next step are accumulated in the same pass
+        // that scales it.  This needs separate storage for the norms
+        // of A, since the scaling factors are still in use then: the
+        // column norms go to `A_col_norms`, and the row norms alternate
+        // between `ework` and a second vector of the same size.
+        let fuse_A = csc_is_consistent(A, dwork.len());
+        let (mut A_col_norms, mut ework_other) = (Vec::new(), Vec::new());
+        if fuse_A {
+            A_col_norms = vec![T::zero(); dwork.len()];
+            ework_other = vec![T::zero(); ework.len()];
+            csc_col_row_norms(A, &mut A_col_norms, ework);
+        }
+        let mut ework: &mut [T] = ework;
+        let mut ework_next: &mut [T] = &mut ework_other;
+        let max_iter = settings.equilibrate_max_iter;
+
         // perform scaling operations for a fixed number of steps
-        for _ in 0..settings.equilibrate_max_iter {
-            kkt_col_norms(P, A, dwork, ework);
-
-            //zero rows or columns should not get scaled
-            dwork.scalarop(|x| if x == T::zero() { T::one() } else { x });
-            ework.scalarop(|x| if x == T::zero() { T::one() } else { x });
-
-            dwork.rsqrt();
-            ework.rsqrt();
-
-            // bound the cumulative scaling
-            for (dwork, &d) in izip!(dwork.iter_mut(), d.iter()) {
-                *dwork = T::clip(dwork, scale_min / d, scale_max / d);
-            }
-            for (ework, &e) in izip!(ework.iter_mut(), e.iter()) {
-                *ework = T::clip(ework, scale_min / e, scale_max / e);
+        for iter in 0..max_iter {
+            if fuse_A {
+                // ework already holds the row norms of A
+                P.col_norms_sym(dwork); // P can be triu
+                for (norm, &norm_A) in zip(&mut *dwork, &A_col_norms) {
+                    *norm = max_nonneg(*norm, norm_A);
+                }
+            } else {
+                kkt_col_norms(P, A, dwork, ework);
             }
 
-            // Scale the problem data and update the
-            // equilibration matrices
-            scale_data(P, A, q, b, Some(dwork), ework);
-            d.hadamard(dwork);
-            e.hadamard(ework);
+            // Turn the norms into scaling factors, then scale the linear
+            // terms and update the equilibration matrices with them
+            ruiz_scaling_step(dwork, d, q, scale_min, scale_max);
+            ruiz_scaling_step(ework, e, b, scale_min, scale_max);
+
+            // Scale the matrix problem data
+            P.lrscale(dwork, dwork); // P[:,:] = Ds*P*Ds
+            if fuse_A && iter + 1 < max_iter {
+                csc_lrscale_with_norms(A, ework, dwork, &mut A_col_norms, ework_next);
+                std::mem::swap(&mut ework, &mut ework_next);
+            } else {
+                A.lrscale(ework, dwork);
+            }
 
             // now use the Dwork array to hold the
             // column norms of the newly scaled P
@@ -325,6 +348,117 @@ fn kkt_col_norms<T: FloatT>(
     P.col_norms_sym(norm_LHS); // P can be triu
     A.col_norms_no_reset(norm_LHS); // incrementally from P norms
     A.row_norms(norm_RHS); // same as column norms of A'
+}
+
+// The helpers below reproduce the norms computed by `kkt_col_norms` with
+// fewer passes over A.  They rely on the following property of the inf
+// norm accumulation `m = T::max(m, T::abs(v))` used there:  starting from
+// zero, the accumulator m is never NaN and never has its sign bit set, a
+// NaN entry v leaves it unchanged, and otherwise the larger of the two
+// operands is kept, where equal operands have identical bit patterns
+// since neither can be a negative zero.   The result is therefore the
+// largest absolute value of the non-NaN entries seen (or zero), which
+// does not depend on the order or on the grouping of the entries, and
+// `max_nonneg` computes the same accumulation step.
+
+// `T::max(m, a)` for m, a that are not negative (or negative zero) and
+// m not NaN.  The result has the same properties as m.
+#[inline(always)]
+fn max_nonneg<T: FloatT>(m: T, a: T) -> T {
+    if a > m {
+        a
+    } else {
+        m
+    }
+}
+
+// true if the sparse storage of A is well formed for `ncols` columns,
+// so that it can be traversed column by column.  Row indices are not
+// checked here.
+fn csc_is_consistent<T: FloatT>(A: &CscMatrix<T>, ncols: usize) -> bool {
+    A.colptr.len() == ncols + 1
+        && A.colptr[0] == 0
+        && A.colptr.windows(2).all(|c| c[0] <= c[1])
+        && A.colptr[ncols] == A.nzval.len()
+        && A.rowval.len() == A.nzval.len()
+}
+
+// Column and row inf norms of A, equal to `A.col_norms(col_norms)` and
+// `A.row_norms(row_norms)`.  Requires `csc_is_consistent`.
+fn csc_col_row_norms<T: FloatT>(A: &CscMatrix<T>, col_norms: &mut [T], row_norms: &mut [T]) {
+    row_norms.fill(T::zero());
+
+    for (col, norm_col) in col_norms.iter_mut().enumerate() {
+        let (first, last) = (A.colptr[col], A.colptr[col + 1]);
+        let vals = &A.nzval[first..last];
+        let rows = &A.rowval[first..last];
+
+        let mut acc = T::zero();
+        for (&val, &row) in zip(vals, rows) {
+            let absval = T::abs(val);
+            acc = max_nonneg(acc, absval);
+            let norm_row = &mut row_norms[row];
+            *norm_row = max_nonneg(*norm_row, absval);
+        }
+        *norm_col = acc;
+    }
+}
+
+// Equal to `A.lrscale(l, r)` followed by `A.col_norms(col_norms)` and
+// `A.row_norms(row_norms)`.  Requires `csc_is_consistent`.
+fn csc_lrscale_with_norms<T: FloatT>(
+    A: &mut CscMatrix<T>,
+    l: &[T],
+    r: &[T],
+    col_norms: &mut [T],
+    row_norms: &mut [T],
+) {
+    assert_eq!(r.len(), col_norms.len());
+    assert_eq!(l.len(), row_norms.len());
+    row_norms.fill(T::zero());
+
+    for (col, (&ri, norm_col)) in zip(r, col_norms).enumerate() {
+        let (first, last) = (A.colptr[col], A.colptr[col + 1]);
+        let vals = &mut A.nzval[first..last];
+        let rows = &A.rowval[first..last];
+
+        let mut acc = T::zero();
+        for (val, &row) in zip(vals, rows) {
+            *val *= l[row] * ri;
+
+            let absval = T::abs(*val);
+            acc = max_nonneg(acc, absval);
+            let norm_row = &mut row_norms[row];
+            *norm_row = max_nonneg(*norm_row, absval);
+        }
+        *norm_col = acc;
+    }
+}
+
+// One step of Ruiz scaling on the vector terms.  On entry `work` holds
+// the row or column norms of the KKT matrix.  It is overwritten with the
+// scaling factors for this step, which are also applied to the linear
+// term `data` and to the cumulative `scaling`.
+fn ruiz_scaling_step<T: FloatT>(
+    work: &mut [T],
+    scaling: &mut [T],
+    data: &mut [T],
+    scale_min: T,
+    scale_max: T,
+) {
+    for ((work, scaling), data) in zip(zip(work, scaling), data) {
+        //zero rows or columns should not get scaled
+        let norm = if *work == T::zero() { T::one() } else { *work };
+
+        let scale = T::recip(T::sqrt(norm));
+
+        // bound the cumulative scaling
+        let scale = T::clip(&scale, scale_min / *scaling, scale_max / *scaling);
+
+        *work = scale;
+        *data *= scale;
+        *scaling *= scale;
+    }
 }
 
 fn scale_data<T: FloatT>(

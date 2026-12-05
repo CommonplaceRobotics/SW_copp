@@ -357,3 +357,65 @@ fn test_matrix_select_rows() {
     assert_eq!(Ared.rowval, Vec::<usize>::new());
     assert_eq!(Ared.nzval, Vec::<f64>::new());
 }
+
+#[test]
+fn test_new_from_triplets_matches_stable_sort() {
+    // reference: the permutation of a stable comparison sort by column
+    // and then row, followed by the consolidation of repeated entries
+    // in that order
+    fn reference(
+        m: usize,
+        n: usize,
+        I: &[usize],
+        J: &[usize],
+        V: &[f64],
+    ) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+        let mut p: Vec<usize> = (0..V.len()).collect();
+        p.sort_by(|&a, &b| J[a].cmp(&J[b]).then(I[a].cmp(&I[b])));
+        let mut colptr = vec![0usize; n + 1];
+        let mut rowval: Vec<usize> = vec![];
+        let mut nzval: Vec<f64> = vec![];
+        let mut last: Option<(usize, usize)> = None;
+        for &k in &p {
+            if last == Some((I[k], J[k])) {
+                let l = nzval.len() - 1;
+                nzval[l] = nzval[l] + V[k];
+            } else {
+                rowval.push(I[k]);
+                nzval.push(V[k]);
+                colptr[J[k] + 1] += 1;
+                last = Some((I[k], J[k]));
+            }
+        }
+        for c in 0..n {
+            colptr[c + 1] += colptr[c];
+        }
+        let _ = m;
+        (colptr, rowval, nzval)
+    }
+
+    let mut state = 24680u64;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state >> 33
+    };
+
+    for &(m, n, nnz) in &[(1usize, 1usize, 0usize), (1, 1, 5), (3, 7, 40), (9, 2, 60), (50, 60, 500)] {
+        let I: Vec<usize> = (0..nnz).map(|_| next() as usize % m).collect();
+        let J: Vec<usize> = (0..nnz).map(|_| next() as usize % n).collect();
+        // values whose sum depends on the order of addition
+        let V: Vec<f64> = (0..nnz)
+            .map(|_| ((next() % 2001) as f64 - 1000.0) * 10f64.powi((next() % 30) as i32 - 15))
+            .collect();
+
+        let (colptr, rowval, nzval) = reference(m, n, &I, &J, &V);
+        let M = CscMatrix::new_from_triplets(m, n, I, J, V);
+
+        assert_eq!(M.colptr, colptr);
+        assert_eq!(M.rowval, rowval);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&M.nzval), bits(&nzval));
+    }
+}

@@ -49,11 +49,12 @@ impl<T: FloatT> MatrixMath<T> for CscMatrix<T> {
         assert_eq!(norms.len(), self.colptr.len() - 1);
 
         for (i, v) in norms.iter_mut().enumerate() {
-            *v = self
-                .nzval
+            // same elements in the same order as
+            // nzval.iter().take(colptr[i + 1]).skip(colptr[i])
+            let last = usize::min(self.colptr[i + 1], self.nzval.len());
+            let first = usize::min(self.colptr[i], last);
+            *v = self.nzval[first..last]
                 .iter()
-                .take(self.colptr[i + 1])
-                .skip(self.colptr[i])
                 .fold(*v, |m, &nzval| T::max(m, T::abs(nzval)));
         }
     }
@@ -207,6 +208,12 @@ fn _csc_symv_unsafe<T: FloatT>(
     }
 }
 
+// true if no element is infinite or NaN.  Written without an early
+// exit so that the loop is branch free.
+fn _all_finite<T: FloatT>(x: &[T]) -> bool {
+    x.iter().fold(true, |acc, &xi| acc & xi.is_finite())
+}
+
 #[allow(non_snake_case)]
 #[allow(clippy::comparison_chain)]
 fn _csc_quad_form<T: FloatT>(M: &CscMatrix<T>, uplo: MatrixTriangle, y: &[T], x: &[T]) -> T {
@@ -217,6 +224,19 @@ fn _csc_quad_form<T: FloatT>(M: &CscMatrix<T>, uplo: MatrixTriangle, y: &[T], x:
     assert!(M.nzval.len() == M.rowval.len());
 
     if M.n == 0 {
+        return T::zero();
+    }
+
+    // Shortcut for a matrix without entries (e.g. the P of an LP or SOCP).
+    // The loop below then computes out += 0*y[col] + 0*x[col] for every
+    // column, starting from out = +0.  For finite x and y every such term
+    // is a (signed) zero and (+0) + (±0) = +0, so the result is exactly +0.
+    // Non-finite inputs fall through to the loop, which produces the NaN.
+    if M.nzval.is_empty()
+        && M.colptr.iter().fold(0, |acc, &p| acc | p) == 0
+        && _all_finite(x)
+        && _all_finite(y)
+    {
         return T::zero();
     }
 
@@ -256,6 +276,20 @@ fn _csc_quad_form<T: FloatT>(M: &CscMatrix<T>, uplo: MatrixTriangle, y: &[T], x:
     out
 }
 
+// Row indices and values of column j as a pair of slices, so that the
+// inner loops of the products below run without per-entry bounds checks
+// on the matrix data.  A column with colptr[j] >= colptr[j+1] is empty.
+#[allow(non_snake_case)]
+#[inline(always)]
+fn _csc_col<T: FloatT>(A: &CscMatrix<T>, j: usize) -> (&[usize], &[T]) {
+    let (first, last) = (A.colptr[j], A.colptr[j + 1]);
+    if first < last {
+        (&A.rowval[first..last], &A.nzval[first..last])
+    } else {
+        (&[], &[])
+    }
+}
+
 // sparse matrix-vector multiply, no transpose
 #[allow(non_snake_case)]
 fn _csc_axpby_N<T: FloatT>(A: &CscMatrix<T>, y: &mut [T], x: &[T], a: T, b: T) {
@@ -280,22 +314,66 @@ fn _csc_axpby_N<T: FloatT>(A: &CscMatrix<T>, y: &mut [T], x: &[T], a: T, b: T) {
     //y += A*x
     if a == T::one() {
         for (j, xj) in x.iter().enumerate().take(A.n) {
-            for i in A.colptr[j]..A.colptr[j + 1] {
-                y[A.rowval[i]] += A.nzval[i] * *xj;
+            let (rows, vals) = _csc_col(A, j);
+            for (&row, &val) in zip(rows, vals) {
+                y[row] += val * *xj;
             }
         }
     } else if a == -T::one() {
         for (j, xj) in x.iter().enumerate().take(A.n) {
-            for i in A.colptr[j]..A.colptr[j + 1] {
-                y[A.rowval[i]] -= A.nzval[i] * *xj;
+            let (rows, vals) = _csc_col(A, j);
+            for (&row, &val) in zip(rows, vals) {
+                y[row] -= val * *xj;
             }
         }
     } else {
         for (j, xj) in x.iter().enumerate().take(A.n) {
-            for i in A.colptr[j]..A.colptr[j + 1] {
-                y[A.rowval[i]] += a * A.nzval[i] * *xj;
+            let (rows, vals) = _csc_col(A, j);
+            for (&row, &val) in zip(rows, vals) {
+                y[row] += a * val * *xj;
             }
         }
+    }
+}
+
+/// Computes both products of the residual calculation in one pass over
+/// the matrix :  `yn += A*xn`  and  `yt = -A'*xt`.
+///
+/// This gives the same values as the two calls
+/// ```text
+/// A.t().gemv(yt, xt, -1, 0);
+/// A.gemv(yn, xn, 1, 1);
+/// ```
+/// since every element of `yn` and `yt` receives the same terms in the
+/// same order (columns in increasing order, and the entries of a column
+/// in storage order) as in `_csc_axpby_T` and `_csc_axpby_N`.
+#[allow(non_snake_case)]
+pub(crate) fn csc_gemv_N_and_neg_T<T: FloatT>(
+    A: &CscMatrix<T>,
+    yn: &mut [T],
+    xn: &[T],
+    yt: &mut [T],
+    xt: &[T],
+) {
+    if xn.len() != A.n
+        || yt.len() != A.n
+        || xt.len() != A.m
+        || A.nzval.len() != *A.colptr.last().unwrap()
+    {
+        // let the separate products deal with inconsistent dimensions
+        _csc_axpby_T(A, yt, xt, -T::one(), T::zero());
+        _csc_axpby_N(A, yn, xn, T::one(), T::one());
+        return;
+    }
+
+    for (j, (ytj, xnj)) in zip(yt.iter_mut(), xn).enumerate() {
+        let (rows, vals) = _csc_col(A, j);
+        let mut acc = T::zero();
+        for (&row, &val) in zip(rows, vals) {
+            acc -= val * xt[row];
+            yn[row] += val * *xnj;
+        }
+        *ytj = acc;
     }
 }
 
@@ -323,21 +401,36 @@ fn _csc_axpby_T<T: FloatT>(A: &CscMatrix<T>, y: &mut [T], x: &[T], a: T, b: T) {
     //y += A*x
     if a == T::one() {
         for (j, yj) in y.iter_mut().enumerate().take(A.n) {
-            for k in A.colptr[j]..A.colptr[j + 1] {
-                *yj += A.nzval[k] * x[A.rowval[k]];
+            let (rows, vals) = _csc_col(A, j);
+            // accumulate in a local, which is the same sequence
+            // of operations as updating *yj in place
+            let mut acc = *yj;
+            for (&row, &val) in zip(rows, vals) {
+                acc += val * x[row];
             }
+            *yj = acc;
         }
     } else if a == -T::one() {
         for (j, yj) in y.iter_mut().enumerate().take(A.n) {
-            for k in A.colptr[j]..A.colptr[j + 1] {
-                *yj -= A.nzval[k] * x[A.rowval[k]];
+            let (rows, vals) = _csc_col(A, j);
+            // accumulate in a local, which is the same sequence
+            // of operations as updating *yj in place
+            let mut acc = *yj;
+            for (&row, &val) in zip(rows, vals) {
+                acc -= val * x[row];
             }
+            *yj = acc;
         }
     } else {
         for (j, yj) in y.iter_mut().enumerate().take(A.n) {
-            for k in A.colptr[j]..A.colptr[j + 1] {
-                *yj += a * A.nzval[k] * x[A.rowval[k]];
+            let (rows, vals) = _csc_col(A, j);
+            // accumulate in a local, which is the same sequence
+            // of operations as updating *yj in place
+            let mut acc = *yj;
+            for (&row, &val) in zip(rows, vals) {
+                acc += a * val * x[row];
             }
+            *yj = acc;
         }
     }
 }

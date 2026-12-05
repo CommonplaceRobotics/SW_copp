@@ -228,3 +228,58 @@ fn test_waxpby() {
 
     assert_eq!(w, [3., -6., 1., 2.]);
 }
+
+#[test]
+fn test_norm_inf_matches_sequential_definition() {
+    // the defining loop: NaN if any element is NaN, else the running
+    // maximum of the absolute values
+    fn reference(v: &[f64]) -> f64 {
+        let mut out = 0.0f64;
+        for &x in v {
+            if x.is_nan() {
+                return f64::NAN;
+            }
+            out = f64::max(out, x.abs());
+        }
+        out
+    }
+
+    let mut state = 987654321u64;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state >> 33
+    };
+
+    for len in 0..70usize {
+        for trial in 0..20 {
+            let mut v: Vec<f64> = (0..len)
+                .map(|_| match next() % 10 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => f64::INFINITY * if next() % 2 == 0 { 1.0 } else { -1.0 },
+                    _ => (next() % 2001) as f64 / 7.0 - 140.0,
+                })
+                .collect();
+            if trial % 4 != 0 {
+                // no infinities in most trials
+                v.iter_mut().for_each(|x| {
+                    if x.is_infinite() {
+                        *x = 1.0
+                    }
+                });
+            }
+            assert_eq!(v.norm_inf().to_bits(), reference(&v).to_bits());
+
+            if len > 0 && trial % 5 == 0 {
+                let k = (next() as usize) % len;
+                v[k] = f64::NAN;
+                assert!(v.norm_inf().is_nan());
+            }
+        }
+    }
+    let empty: [f64; 0] = [];
+    assert_eq!(empty.norm_inf().to_bits(), 0.0f64.to_bits());
+    assert_eq!([-0.0f64].norm_inf().to_bits(), 0.0f64.to_bits());
+}

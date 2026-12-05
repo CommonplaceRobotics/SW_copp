@@ -4,6 +4,20 @@
 //! - Keep one stable, user-facing option model across multiple solvers;
 //! - Allow advanced users to pass raw [`DefaultSettings<f64>`](clarabel::solver::DefaultSettings) when needed;
 //! - Prevent duplicated console output by coordinating crate-level [`Verbosity`](crate::diag::Verbosity) and Clarabel's internal `settings.verbose`.
+//!
+//! # Performance notes
+//! The bundled Clarabel sources (`vendor/clarabel`) are tuned for the long, chain-structured problems produced by this crate.
+//! None of the following affects the computed profile; results are bit-identical in all cases.
+//! - **Threads.** The solver stays on the calling thread by default. Setting `clarabel_settings.max_threads` to 2 or more lets the two
+//!   independent KKT solves of each interior-point iteration of a large problem run on two threads of the global `rayon` pool (about 10 % faster
+//!   at 1001 stations). The result is bit-identical and independent of scheduling, provided the calling thread uses the default floating-point
+//!   environment (rounding mode, flush-to-zero); a host that changes it should keep the default single-thread setting.
+//! - **Repeated solves.** Each thread remembers the fill-reducing ordering of the KKT sparsity pattern it ordered last, so solving a problem of
+//!   identical structure again on the same thread skips the ordering step.
+//! - **Build profile.** `lto = "fat"`, `codegen-units = 1`, `panic = "abort"` and `-C target-cpu=native` were measured on the TOPP3-SOCP benchmark
+//!   (`examples/bench_topp3.rs`): all of them leave the result bit-identical (rustc never contracts `a * b + c` into a fused multiply-add on its own),
+//!   and none of them changed the run time by more than the measurement noise of about 2 %. They are profile settings of the final binary, so a
+//!   downstream application has to set them in its own `Cargo.toml` / `RUSTFLAGS`; this library does not require them.
 
 use crate::copp::copp3::{Topp3Profile, formulation::set_ab_stationary_topp3};
 use crate::diag::{CoppError, Verbosity};

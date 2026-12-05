@@ -316,3 +316,118 @@ fn test_zero_column_error() {
 
     assert!(QDLDLFactorisation::new(&A, Some(opts)).is_err());
 }
+
+// A numerical refactorisation uses the elimination pattern recorded by the
+// first factorisation.  It must reproduce a from-scratch factorisation of
+// the same data bit for bit.
+#[test]
+fn test_refactor_matches_fresh_factorisation() {
+    // deterministic pseudo random values in (0,1)
+    let mut state = 0x2545F4914F6CDD1D_u64;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((state >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+
+    // quasidefinite test matrix with a banded part, a few long range
+    // couplings and one dense column, upper triangle only
+    let n = 60;
+    let (mut I, mut J, mut V) = (vec![], vec![], vec![]);
+    let mut Dsigns = vec![1_i8; n];
+    for j in 0..n {
+        if j >= n / 2 {
+            Dsigns[j] = -1;
+        }
+        for i in 0..j {
+            let coupled = j - i <= 2 || (i * 7 + j * 3) % 11 == 0 || j == n - 1;
+            if coupled {
+                I.push(i);
+                J.push(j);
+                V.push(next() - 0.5);
+            }
+        }
+        I.push(j);
+        J.push(j);
+        V.push(Dsigns[j] as f64 * (40.0 + next()));
+    }
+    let mut A = CscMatrix::new_from_triplets(n, n, I, J, V);
+    let indices: Vec<usize> = (0..A.nnz()).collect();
+
+    let opts = QDLDLSettingsBuilder::default()
+        .logical(true)
+        .Dsigns(Dsigns.clone())
+        .build()
+        .unwrap();
+    let mut factors = QDLDLFactorisation::<f64>::new(&A, Some(opts)).unwrap();
+    assert!(factors.workspace.pattern.is_some());
+
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<u64>>();
+
+    for _ in 0..3 {
+        // new values, same signs on the diagonal
+        for v in A.nzval.iter_mut() {
+            *v = next() - 0.5;
+        }
+        for j in 0..n {
+            let diag = A.colptr[j + 1] - 1;
+            assert_eq!(A.rowval[diag], j);
+            A.nzval[diag] = Dsigns[j] as f64 * (40.0 + next());
+        }
+
+        factors.update_values(&indices, &A.nzval);
+        factors.refactor().unwrap();
+
+        let opts = QDLDLSettingsBuilder::default()
+            .perm(factors.perm.clone())
+            .Dsigns(Dsigns.clone())
+            .build()
+            .unwrap();
+        let fresh = QDLDLFactorisation::<f64>::new(&A, Some(opts)).unwrap();
+
+        assert_eq!(factors.L.colptr, fresh.L.colptr);
+        assert_eq!(factors.L.rowval, fresh.L.rowval);
+        assert_eq!(bits(&factors.L.nzval), bits(&fresh.L.nzval));
+        assert_eq!(bits(&factors.D), bits(&fresh.D));
+        assert_eq!(bits(&factors.Dinv), bits(&fresh.Dinv));
+        assert_eq!(factors.positive_inertia(), fresh.positive_inertia());
+        assert_eq!(factors.regularize_count(), fresh.regularize_count());
+
+        // the mapped update path writes the same data
+        let mapped = factors.map_indices(&indices);
+        let scrambled: Vec<f64> = A.nzval.iter().map(|v| v + 1.0).collect();
+        factors.update_values(&indices, &scrambled);
+        factors.update_values_mapped(&mapped, &A.nzval);
+        factors.refactor().unwrap();
+        assert_eq!(bits(&factors.L.nzval), bits(&fresh.L.nzval));
+        assert_eq!(bits(&factors.D), bits(&fresh.D));
+    }
+}
+
+// a zero pivot found by the numerical refactorisation is reported, and
+// the factorisation remains usable afterwards
+#[test]
+fn test_refactor_zero_pivot() {
+    let A = test_matrix_4x4();
+    let indices: Vec<usize> = (0..A.nnz()).collect();
+    let opts = QDLDLSettingsBuilder::default()
+        .perm(vec![0, 1, 2, 3])
+        .regularize_enable(false)
+        .build()
+        .unwrap();
+    let mut factors = QDLDLFactorisation::<f64>::new(&A, Some(opts)).unwrap();
+    assert!(factors.workspace.pattern.is_some());
+    let D = factors.D.clone();
+
+    let mut vals = A.nzval.clone();
+    vals[1] = 0.0; // A[0,1]
+    vals[2] = 0.0; // A[1,1]
+    factors.update_values(&indices, &vals);
+    assert!(matches!(factors.refactor(), Err(QDLDLError::ZeroPivot)));
+    assert_eq!(factors.D[2..], [0.0, 0.0]);
+
+    factors.update_values(&indices, &A.nzval);
+    factors.refactor().unwrap();
+    assert_eq!(factors.D, D);
+}

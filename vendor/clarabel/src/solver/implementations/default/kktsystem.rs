@@ -29,6 +29,22 @@ pub struct DefaultKKTSystem<T> {
     workx: Vec<T>,
     workz: Vec<T>,
     work_conic: Vec<T>,
+
+    // right-hand side (x part) of the constant KKT solve, captured by
+    // `update` and consumed by the next `solve`
+    const_rhs_x: Vec<T>,
+
+    // true when `update` has refactored the KKT matrix but the constant
+    // solve for (x2,z2) has not been carried out yet
+    const_solve_pending: bool,
+
+    // Terms of the Δτ denominator that depend only on (x2,z2) and the
+    // problem data: <q,x2>, <b,z2> and x2'Px2.  They are evaluated once
+    // per constant solve and reused by every `solve` that uses the same
+    // (x2,z2), instead of being recomputed from identical inputs.
+    q_dot_x2: T,
+    b_dot_z2: T,
+    quad_x2: T,
 }
 
 impl<T> DefaultKKTSystem<T>
@@ -74,6 +90,8 @@ where
         //additional conic workspace vector compatible with s and z
         let work_conic = vec![T::zero(); m];
 
+        let const_rhs_x = vec![T::zero(); n];
+
         Self {
             kktsolver,
             x1,
@@ -83,6 +101,11 @@ where
             workx,
             workz,
             work_conic,
+            const_rhs_x,
+            const_solve_pending: false,
+            q_dot_x2: T::zero(),
+            b_dot_z2: T::zero(),
+            quad_x2: T::zero(),
         }
     }
 }
@@ -115,11 +138,23 @@ where
         let is_success = self.kktsolver.update(cones, settings.core());
 
         if !is_success {
+            self.const_solve_pending = false;
             return is_success;
         }
 
-        // calculate KKT solution for constant terms
-        self.solve_constant_rhs(data, settings.core())
+        // The KKT solution for the constant terms, (x2,z2), is only ever
+        // read by `solve`.  Its computation is therefore deferred to the
+        // next call of `solve`, where it is independent of the solve for
+        // the variable right-hand side and can share a `solve_two` call
+        // with it.  The right-hand side is captured now, exactly as the
+        // immediate solve would have formed it: workx .= -q (the `b` part
+        // is `data.b`, which does not change between `update` and `solve`).
+        // If the solve fails, the failure is reported by `solve` instead.
+        self.workx.axpby(-T::one(), &data.q, T::zero()); //workx .= -q
+        self.const_rhs_x.copy_from(&self.workx);
+        self.const_solve_pending = true;
+
+        is_success
 
         //PJG is_success should be a Result in rust
     }
@@ -135,7 +170,6 @@ where
         settings: &DefaultSettings<T>,
     ) -> bool {
         let (x1, z1) = (&mut self.x1, &mut self.z1);
-        let (x2, z2) = (&self.x2, &self.z2); //from constant solve, so not mut
         let (workx, workz) = (&mut self.workx, &mut self.workz);
 
         // solve for (x1,z1)
@@ -159,11 +193,38 @@ where
 
         // ---------------------------------------------------
         // this solves the variable part of reduced KKT system
-        self.kktsolver.setrhs(workx, workz);
-        let is_success = self.kktsolver.solve(Some(x1), Some(z1), settings.core());
+        let is_success = if self.const_solve_pending {
+            // also carry out the deferred solve for the constant terms
+            self.const_solve_pending = false;
+            let (ok_const, ok_var) = self.kktsolver.solve_two(
+                (&self.const_rhs_x, &data.b),
+                (Some(&mut self.x2), Some(&mut self.z2)),
+                (workx, workz),
+                (Some(x1), Some(z1)),
+                settings.core(),
+            );
+            if ok_const {
+                // (x2,z2) are new: refresh the terms derived from them
+                self.q_dot_x2 = data.q.dot(&self.x2);
+                self.b_dot_z2 = data.b.dot(&self.z2);
+                self.quad_x2 = data.P.sym_up().quad_form(&self.x2, &self.x2);
+            } else {
+                // A failed constant solve used to be detected in `update`,
+                // which left workx holding its right-hand side.  The next
+                // `update` forms -q + 0 * workx, whose zero signs depend on
+                // that content, so put it back.
+                workx.copy_from(&self.const_rhs_x);
+            }
+            ok_const && ok_var
+        } else {
+            self.kktsolver.setrhs(workx, workz);
+            self.kktsolver.solve(Some(x1), Some(z1), settings.core())
+        };
         if !is_success {
             return false;
         }
+        let (x2, z2) = (&self.x2, &self.z2); //from constant solve, so not mut
+        let (q_dot_x2, b_dot_z2, quad_x2) = (self.q_dot_x2, self.b_dot_z2, self.quad_x2);
 
         // solve for Δτ.
         // -----------
@@ -171,19 +232,23 @@ where
         let ξ = workx;
         ξ.axpby(T::recip(variables.τ), &variables.x, T::zero());
 
+        // The inner products with x2 and z2 are those cached at the
+        // constant solve.
+        let dot_q_x1 = data.q.dot(x1);
+        let dot_b_z1 = data.b.dot(z1);
+
         let two: T = (2.).as_T();
         let tau_num = rhs.τ - rhs.κ / variables.τ
-            + data.q.dot(x1)
-            + data.b.dot(z1)
+            + dot_q_x1
+            + dot_b_z1
             + two * data.P.sym_up().quad_form(ξ, x1);
 
         // offset ξ for the quadratic form in the denominator
         let ξ_minus_x2 = ξ; //alias to ξ, same as workx
         ξ_minus_x2.axpby(-T::one(), x2, T::one());
 
-        let mut tau_den = variables.κ / variables.τ - data.q.dot(x2) - data.b.dot(z2);
-        tau_den +=
-            data.P.sym_up().quad_form(ξ_minus_x2, ξ_minus_x2) - data.P.sym_up().quad_form(x2, x2);
+        let mut tau_den = variables.κ / variables.τ - q_dot_x2 - b_dot_z2;
+        tau_den += data.P.sym_up().quad_form(ξ_minus_x2, ξ_minus_x2) - quad_x2;
 
         // solve for (Δx,Δz)
         // -----------
@@ -263,20 +328,6 @@ impl<T> DefaultKKTSystem<T>
 where
     T: FloatT,
 {
-    fn solve_constant_rhs(
-        &mut self,
-        data: &DefaultProblemData<T>,
-        settings: &DefaultSettings<T>,
-    ) -> bool {
-        self.workx.axpby(-T::one(), &data.q, T::zero()); //workx .= -q
-        self.kktsolver.setrhs(&self.workx, &data.b);
-        let is_success =
-            self.kktsolver
-                .solve(Some(&mut self.x2), Some(&mut self.z2), settings.core());
-
-        is_success
-    }
-
     pub(crate) fn update_P(&mut self, P: &CscMatrix<T>) {
         self.kktsolver.update_P(P);
     }
