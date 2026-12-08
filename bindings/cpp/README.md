@@ -82,6 +82,14 @@ cmake --build bindings/cpp/build --config Release
 
 `COPP_LINK_STATIC=ON` is the default. Set `-DCOPP_LINK_STATIC=OFF` to use the shared C++ facade library (`copp_cpp.dll`, `libcopp_cpp.so`, or `libcopp_cpp.dylib`). The installed CMake target propagates the required C++ import macro for shared builds. On Windows source-tree dynamic builds, the CMake example/test targets copy the runtime DLL next to the executable.
 
+For consumers built with the MSVC debug runtime (`/MDd`, `_ITERATOR_DEBUG_LEVEL=2`), the C++ parts of the static library must use the same runtime, otherwise linking fails with `LNK2038`. Build the staticlib with `CXXFLAGS=/MDd` (this also applies to the `cxx` crate):
+
+```powershell
+$env:CXXFLAGS = '/MDd'
+cargo rustc --release --lib --crate-type staticlib --features cpp
+Remove-Item Env:CXXFLAGS
+```
+
 If Eigen is installed and discoverable by CMake, omit `-DCOPP_CPP_WITH_EIGEN=OFF` to enable `copp/eigen.hpp`.
 
 ### Install And Link
