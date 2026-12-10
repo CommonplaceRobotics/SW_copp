@@ -19,6 +19,7 @@ pub(crate) mod exact_interval;
 pub(crate) mod formulation;
 pub(crate) mod interpolation;
 pub(crate) mod opt3;
+pub(crate) mod ultrafast3;
 
 pub use formulation::{Topp3Profile, Topp3ProfileMut, Topp3ProfileRef};
 
@@ -45,6 +46,14 @@ pub(crate) mod stable {
         pub use super::super::interpolation::force_positive_a;
         pub use super::super::opt3::ClarabelExpertInfor3rd;
         pub use super::super::opt3::topp3_lp::*;
+    }
+
+    pub(crate) mod topp3_ultrafast {
+        pub use super::super::ultrafast3::{
+            AxisLimits, LimitUsage, Topp3UltrafastOptions, Topp3UltrafastResult,
+            Topp3UltrafastStatus, UltrafastPlan, UltrafastPlanOptions, limit_usage, plan_ultrafast,
+            plan_ultrafast_with_stations, topp3_ultrafast,
+        };
     }
 
     pub(crate) mod topp3_socp {

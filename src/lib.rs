@@ -165,6 +165,16 @@ pub mod solver {
         pub use crate::copp::copp3::stable::topp3_socp::*;
         pub use crate::topp3_basic::*;
     }
+
+    /// Ultrafast TOPP3 backend (structured interior-point method, no conic solver).
+    ///
+    /// Input: constraints, station window and a second-order reference profile.
+    /// Output: a `Topp3Profile` that satisfies every row at every station.
+    /// Scenario: rest-to-rest third-order planning when the solve time matters.
+    pub mod topp3_ultrafast {
+        pub use crate::copp::copp3::stable::topp3_ultrafast::*;
+        pub use crate::topp3_basic::*;
+    }
 }
 
 /// Time-grid interpolation policy used when converting trajectory profiles to time-domain samples.
