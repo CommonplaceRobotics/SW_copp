@@ -39,7 +39,7 @@ The algorithmic background, open-source algorithm availability, benchmark tables
 | Robot | station grids, path sampling, velocity/acceleration/jerk/torque limits, raw constraints, inverse-dynamics callbacks |
 | TOPP2 | `copp::solver::topp2_ra`, `copp::solver::reach_set2`, TOPP2 interpolation helpers |
 | COPP2 | `copp::solver::copp2_socp`, objective descriptors, expert results |
-| TOPP3 | `copp::solver::topp3_lp`, `copp::solver::topp3_socp`, TOPP3 interpolation helpers |
+| TOPP3 | `copp::solver::topp3_lp`, `copp::solver::topp3_socp`, `copp::solver::topp3_ultrafast`, TOPP3 interpolation helpers |
 | COPP3 | `copp::solver::copp3_socp`, objective descriptors, expert results |
 | Clarabel | raw `copp::clarabel::Settings`, `copp::clarabel::Options`, solver status, residuals, linear-solver information |
 | Eigen | optional adapters in `copp/eigen.hpp` for borrowing Eigen vectors/matrices and mapping returned `copp::Matrix` values |
@@ -415,6 +415,7 @@ Raw constraints follow the Rust/Python mathematical convention:
 | `copp::solver::copp2_socp` | 2 | convex | Clarabel SOCP | conic optimization and expert diagnostics |
 | `copp::solver::topp3_lp` | 3 | time | Clarabel LP | linearized third-order baseline |
 | `copp::solver::topp3_socp` | 3 | time | Clarabel SOCP | iterative third-order convex refinement |
+| `copp::solver::topp3_ultrafast` | 3 | time | banded interior-point method | fast rest-to-rest planning from a path and per-axis limits |
 | `copp::solver::copp3_socp` | 3 | convex | Clarabel SOCP | third-order convex-objective conic optimization |
 
 `topp2_ra` solves second-order time-optimal problems and returns an accepted `std::vector<double>` profile `a`. Use `reach_set2` when reachable intervals themselves are the main output rather than the recovered profile.
@@ -422,6 +423,18 @@ Raw constraints follow the Rust/Python mathematical convention:
 `copp2_socp` solves second-order convex-objective problems through Clarabel. Use `solve` for the accepted profile and `solve_expert` when application code needs solver status, residuals, raw vectors, objective value, or per-objective terms.
 
 `topp3_lp` and `topp3_socp` solve third-order time-optimal problems from the shared `copp::solver::topp3::Problem` descriptor. Both return `Profile3rd`; expert variants expose Clarabel diagnostics.
+
+`topp3_ultrafast` solves rest-to-rest third-order time-optimal problems without a conic solver and without a linearization profile. `plan` takes a `Path` and per-axis velocity, acceleration and jerk limits (`AxisLimits`) and returns a `Plan` with stations, a `Profile3rd`, the time of every station, the duration and the limit usage; `plan_with_stations` does the same on caller-chosen stations; `limit_usage` re-checks a motion on a finer sampling; `solve` is the low-level entry point on a `ConstraintsRef`.
+
+```cpp
+namespace ultrafast = copp::solver::topp3_ultrafast;
+
+auto limits = ultrafast::AxisLimits::symmetric({1.0, 1.5}, {4.0, 5.0}, {40.0, 50.0});
+auto plan = ultrafast::plan(path, limits);
+auto usage = ultrafast::limit_usage(path, plan.s, plan.profile, limits, 32);
+auto s_t = copp::interpolation::t_to_s_topp3_uniform(plan.s, plan.profile, plan.t_s, 1.0e-3);
+auto q_t = path.evaluate_q(s_t).q;
+```
 
 `copp3_socp` solves third-order convex-objective problems through Clarabel.
 
@@ -677,6 +690,7 @@ Solvers:
 - [`examples/copp2_socp.cpp`](examples/copp2_socp.cpp);
 - [`examples/topp3_lp.cpp`](examples/topp3_lp.cpp);
 - [`examples/topp3_socp.cpp`](examples/topp3_socp.cpp);
+- [`examples/topp3_ultrafast.cpp`](examples/topp3_ultrafast.cpp);
 - [`examples/copp3_socp.cpp`](examples/copp3_socp.cpp).
 
 ## Troubleshooting

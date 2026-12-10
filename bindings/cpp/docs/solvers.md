@@ -13,6 +13,7 @@ and `solve` names when that is natural for C++.
 | `copp2_socp` | 2 | convex | Clarabel SOCP | conic formulation and diagnostics |
 | `topp3_lp` | 3 | time | Clarabel LP | linearized TOPP3 baseline |
 | `topp3_socp` | 3 | time | Clarabel SOCP | iterative convex refinement |
+| `topp3_ultrafast` | 3 | time | banded interior-point method | fast rest-to-rest planning |
 | `copp3_socp` | 3 | convex | Clarabel SOCP | third-order convex optimization |
 
 ## TOPP2-RA
@@ -166,6 +167,48 @@ if (expert.profile) {
 }
 ```
 
+## TOPP3-Ultrafast
+
+Input for `plan`: a `Path` with third-order derivatives, per-axis velocity,
+acceleration and jerk limits (`AxisLimits`), and optional `PlanOptions`.
+`plan_with_stations` takes caller-chosen stations instead.
+
+Output: a `Plan` with the stations `s`, a `Profile3rd`, the time `t_s` of every
+station, the traversal time, the applied time scale, the limit usage and
+iteration counts. The motion is rest-to-rest and stays exactly on the path.
+
+The limits are checked by sampling between the stations, not by a proof. Keep
+`limit_margin` above zero and re-check a plan with `limit_usage` and more
+subsamples when the stations are coarse.
+
+```cpp
+namespace ultrafast = copp::solver::topp3_ultrafast;
+
+auto limits = ultrafast::AxisLimits::symmetric({1.0, 1.5}, {4.0, 5.0}, {40.0, 50.0});
+auto plan = ultrafast::plan(path, limits);
+
+// Independent limit check on a finer sampling; every ratio should be <= 1.
+auto usage = ultrafast::limit_usage(path, plan.s, plan.profile, limits, 32);
+
+auto s_t = copp::interpolation::t_to_s_topp3_uniform(plan.s, plan.profile, plan.t_s, 1.0e-3);
+```
+
+The low-level `solve` works on a `ConstraintsRef` that already holds the
+first-, second- and third-order rows. It needs a second-order reference profile
+(normally the `topp2_ra` result) but no linearization profile:
+
+```cpp
+const copp::IndexInterval interval{0, s.size() - 1};
+auto a_reference = copp::solver::topp2_ra::solve(
+    copp::solver::topp2_ra::Problem{robot.constraints(), interval});
+auto result = ultrafast::solve(robot.constraints(), interval, a_reference);
+auto exceed = robot.constraints().exceed_topp3(result.profile);
+```
+
+`result.status` is `SolveStatus::Converged` or `SolveStatus::MaxIterations`; the
+profile is feasible in both cases. The limits between the stations are verified
+by sampling, not by a proof, so keep `PlanOptions::limit_margin` above zero.
+
 ## Tutorial Sources
 
 - `bindings/cpp/examples/topp2_ra.cpp`
@@ -173,4 +216,5 @@ if (expert.profile) {
 - `bindings/cpp/examples/copp2_socp.cpp`
 - `bindings/cpp/examples/topp3_lp.cpp`
 - `bindings/cpp/examples/topp3_socp.cpp`
+- `bindings/cpp/examples/topp3_ultrafast.cpp`
 - `bindings/cpp/examples/copp3_socp.cpp`

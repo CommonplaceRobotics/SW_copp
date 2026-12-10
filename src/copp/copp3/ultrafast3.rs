@@ -40,7 +40,8 @@ const NAME: &str = "topp3_ultrafast";
 /// Options of [`topp3_ultrafast`].
 #[derive(Clone, Debug)]
 pub struct Topp3UltrafastOptions {
-    /// Maximum number of interior-point iterations.
+    /// Maximum number of interior-point iterations. With `0` the feasible starting profile is
+    /// returned unchanged.
     pub max_iter: usize,
     /// Relative optimality tolerance: the iteration stops once the complementarity gap is below
     /// this fraction of the traversal time. The profile is feasible at every iteration, so a
@@ -889,7 +890,9 @@ pub fn topp3_ultrafast(
             "step_fraction must lie in (0, 1) and tol_rel must be positive".into(),
         ));
     }
-    if n < ns0 + ns1 + 2 {
+    // Checked sums: huge counts must be rejected, not wrap around.
+    let needed = ns0.checked_add(ns1).and_then(|v| v.checked_add(2));
+    if needed.is_none_or(|needed| n < needed) {
         return invalid(format!(
             "{} stations are too few for num_stationary = {:?}",
             n + 1,
@@ -1066,6 +1069,9 @@ pub fn topp3_ultrafast(
         slots.append(&mut fwd);
         slots.append(&mut bwd);
     }
+    if slots.is_empty() {
+        return invalid("the constraints hold no finite limit row on the station window".into());
+    }
     let n_rows = (slots.len() * len + m) as f64;
     if !(options.gap_start > 0.0) || !(0.0..1.0).contains(&options.centering_min) {
         return Err(CoppError::InvalidOptions(
@@ -1090,7 +1096,7 @@ pub fn topp3_ultrafast(
     // Strictly feasible start: cap the reference by what the third-order rows allow with
     // `b = c = 0`, smooth it, taper it towards the resting ends, and scale it under every row.
     let a_ref_max = a_reference.iter().fold(0.0_f64, |acc, &v| acc.max(v));
-    if !(a_ref_max > 0.0) || !a_ref_max.is_finite() {
+    if !(a_ref_max > 0.0) || a_reference.iter().any(|v| !v.is_finite()) {
         return invalid("a_reference must be finite with a positive maximum".into());
     }
     let mut capped = vec![0.0; n + 1];
@@ -1252,13 +1258,13 @@ pub fn topp3_ultrafast(
 
     let tau = options.step_fraction;
     let mut alpha_d = 0.0;
-    let mut time = f64::INFINITY;
-    let mut gap_rel = f64::INFINITY;
+    let mut time: f64;
+    let mut gap_rel: f64;
     let mut status = Topp3UltrafastStatus::MaxIterations;
     let mut iterations = 0;
     let mut initialized = false;
 
-    for iter in 0..=options.max_iter {
+    loop {
         // Station values, objective gradient and Hessian.
         acc.clear();
         if !eval_stations(&x, &mut st) {
@@ -1352,7 +1358,7 @@ pub fn topp3_ultrafast(
             status = Topp3UltrafastStatus::Converged;
             break;
         }
-        if iter == options.max_iter {
+        if iterations == options.max_iter {
             break;
         }
         iterations += 1;
@@ -1520,10 +1526,11 @@ impl AxisLimits {
 /// Options of [`plan_ultrafast`].
 #[derive(Clone, Debug)]
 pub struct UltrafastPlanOptions {
-    /// Number of stations, spread uniformly over the path parameter (at least 8).
+    /// Number of stations spread over the path parameter (8 to 1 000 000).
     pub stations: usize,
-    /// Limit checks per station interval after the solve (at least 1). The solver enforces the
-    /// limits at the stations; the check also covers the points in between.
+    /// Limit checks per station interval after every solve (`0` is treated as 1). The solver
+    /// enforces the limits at the stations; the check also covers the points in between. The
+    /// delivered motion is always checked once more with at least 8 subsamples per interval.
     pub subsamples: usize,
     /// Fraction of every limit that is held back, e.g. `0.01` plans against 99 % of the limits.
     pub limit_margin: f64,
@@ -1532,9 +1539,10 @@ pub struct UltrafastPlanOptions {
     pub time_grading: f64,
     /// Extra solves after the first limit check. A correction pass hands the solver less of a
     /// limit only at the stations next to which the motion exceeded it, which costs far less
-    /// time than stretching the whole motion. The fastest checked motion is returned.
+    /// time than stretching the whole motion. The fastest checked motion is returned. At most 64.
     pub correction_passes: usize,
-    /// A correction pass runs only if the time scale exceeds `1 + correction_threshold`.
+    /// A correction pass runs only if the time scale exceeds `1 + correction_threshold`
+    /// (not negative).
     pub correction_threshold: f64,
     /// Options of the underlying [`topp3_ultrafast`] solve.
     pub solver: Topp3UltrafastOptions,
@@ -1588,12 +1596,12 @@ pub struct UltrafastPlan {
     pub duration: f64,
     /// Uniform time scale applied after the limit check (1 means the solver's profile was kept).
     pub time_scale: f64,
-    /// Limit ratios of the delivered motion at the checked samples (each at most
-    /// `1 - limit_margin`).
+    /// Limit ratios of the delivered motion at the samples the planner checked (each at most
+    /// `1 - limit_margin` there; a finer [`limit_usage`] check can be slightly higher).
     pub usage: LimitUsage,
     /// Interior-point iterations over all solves.
     pub iterations: usize,
-    /// Number of solves (1 if no correction pass was needed).
+    /// Number of solves that were run (1 if no correction pass was needed).
     pub passes: usize,
 }
 
@@ -1604,7 +1612,9 @@ pub struct UltrafastPlan {
 /// evaluated exactly at every sample; nothing is interpolated.
 ///
 /// # Errors
-/// Returns [`CoppError`] if the sizes disagree or the path cannot be evaluated on `s`.
+/// Returns [`CoppError`] if the sizes disagree, `s` is not finite and strictly increasing, the
+/// profile is not finite, more than 2^22 samples are requested, or the path cannot be evaluated
+/// on `s`.
 pub fn limit_usage(
     path: &crate::path::Path,
     s: &[f64],
@@ -1626,8 +1636,18 @@ pub fn limit_usage(
     )
 }
 
+/// Largest number of path samples one limit check may evaluate (station intervals times
+/// `subsamples + 1`). Larger requests are rejected instead of exhausting the memory.
+const MAX_USAGE_SAMPLES: usize = 1 << 22;
+/// Largest number of stations `plan_ultrafast` spreads over the path.
+const MAX_PLAN_STATIONS: usize = 1_000_000;
+/// Largest accepted `UltrafastPlanOptions::correction_passes`.
+const MAX_CORRECTION_PASSES: usize = 64;
+
 /// Subsamples used by the planner in the intervals that decide the time scale.
 const REFINED_SUBSAMPLES: usize = 24;
+/// Subsamples of the final check of the delivered motion, in every interval.
+const FINAL_SUBSAMPLES: usize = 8;
 /// Intervals whose time-scale demand reaches this share of the largest one are refined.
 const REFINE_SHARE: f64 = 0.97;
 
@@ -1690,13 +1710,28 @@ fn check_usage_input(
     limits: &AxisLimits,
 ) -> Result<usize, CoppError> {
     limits.check(path.dim())?;
+    let invalid = |msg: &str| Err(CoppError::InvalidInput("limit_usage".into(), msg.into()));
     let n = s.len().saturating_sub(1);
     let (ns0, ns1) = profile.num_stationary;
-    if n < 1 || profile.a.len() != s.len() || profile.b.len() != s.len() || ns0 + ns1 > n {
-        return Err(CoppError::InvalidInput(
-            "limit_usage".into(),
-            "profile and stations disagree in length".into(),
-        ));
+    // Checked sum: huge stationary counts must be rejected, not wrap around.
+    if n < 1
+        || profile.a.len() != s.len()
+        || profile.b.len() != s.len()
+        || ns0.checked_add(ns1).is_none_or(|v| v > n)
+    {
+        return invalid("profile and stations disagree in length");
+    }
+    // The ratios are collected with `f64::max`, which would silently drop a NaN.
+    if s.iter().any(|v| !v.is_finite()) || s.windows(2).any(|w| !(w[1] > w[0])) {
+        return invalid("stations must be finite and strictly increasing");
+    }
+    if profile
+        .a
+        .iter()
+        .chain(profile.b.iter())
+        .any(|v| !v.is_finite())
+    {
+        return invalid("the profile must be finite");
     }
     Ok(n)
 }
@@ -1715,8 +1750,21 @@ fn sample_usage(
     let dim = path.dim();
     let n = s.len() - 1;
     let (ns0, ns1) = profile.num_stationary;
+    let count = k_sub
+        .checked_add(1)
+        .and_then(|per| per.checked_mul(intervals.len()))
+        .filter(|&count| count <= MAX_USAGE_SAMPLES);
+    let Some(count) = count else {
+        return Err(CoppError::InvalidInput(
+            "limit_usage".into(),
+            format!(
+                "{} station intervals with {k_sub} subsamples exceed {MAX_USAGE_SAMPLES} samples",
+                intervals.len()
+            ),
+        ));
+    };
     let per = k_sub + 1;
-    let mut points = Vec::with_capacity(intervals.len() * per);
+    let mut points = Vec::with_capacity(count);
     for &k in intervals {
         let h = s[k + 1] - s[k];
         for j in 0..k_sub {
@@ -1749,10 +1797,10 @@ fn sample_usage(
         // Path jerk of a stationary block: sqrt(a) * c is constant there.
         let block = if k < ns0 {
             let dist = s[ns0] - s[0];
-            Some((s[0], dist, a[ns0]))
+            Some((s[0], dist, a[ns0].max(0.0)))
         } else if k >= n - ns1 {
             let dist = s[n] - s[n - ns1];
-            Some((s[n], -dist, a[n - ns1]))
+            Some((s[n], -dist, a[n - ns1].max(0.0)))
         } else {
             None
         };
@@ -1813,6 +1861,8 @@ fn sample_usage(
 /// The check samples the intervals that decide the time scale densely. If the scale exceeds
 /// `1 + correction_threshold`, up to `correction_passes` further solves hand the solver less of
 /// a limit at the stations next to which it was exceeded, and the fastest checked motion wins.
+/// The winner is checked once more with at least 8 subsamples in every interval and stretched
+/// if needed.
 /// The limits are verified by sampling, not by a proof, so keep a `limit_margin` above zero.
 ///
 /// # Errors
@@ -1823,13 +1873,16 @@ pub fn plan_ultrafast(
     options: &UltrafastPlanOptions,
 ) -> Result<UltrafastPlan, CoppError> {
     limits.check(path.dim())?;
-    if options.stations < 8
+    if !(8..=MAX_PLAN_STATIONS).contains(&options.stations)
         || !(0.0..=1.0).contains(&options.time_grading)
         || !(0.0..1.0).contains(&options.limit_margin)
     {
         return Err(CoppError::InvalidOptions(
             "plan_ultrafast".into(),
-            "stations must be at least 8, time_grading in [0, 1] and limit_margin in [0, 1)".into(),
+            format!(
+                "stations must lie in [8, {MAX_PLAN_STATIONS}], time_grading in [0, 1] and \
+                 limit_margin in [0, 1)"
+            ),
         ));
     }
     let n = options.stations;
@@ -1961,12 +2014,23 @@ pub fn plan_ultrafast_with_stations(
             "at least 8 stations are needed and limit_margin must lie in [0, 1)".into(),
         ));
     }
+    if options.correction_passes > MAX_CORRECTION_PASSES || !(options.correction_threshold >= 0.0) {
+        return Err(CoppError::InvalidOptions(
+            PLAN.into(),
+            format!(
+                "correction_passes must be at most {MAX_CORRECTION_PASSES} and \
+                 correction_threshold must not be negative"
+            ),
+        ));
+    }
     let keep = 1.0 - options.limit_margin;
     let interval = (0, n - 1);
     // Share of each limit (velocity, acceleration, jerk) handed to the solver per station.
     let mut station_keep = [(); 3].map(|_| vec![keep; n]);
     let mut best: Option<UltrafastPlan> = None;
+    let mut solves = 0;
     for pass in 0..=options.correction_passes {
+        solves = pass + 1;
         let (robot, a_reference) = second_order_profile(path, limits, &s, &station_keep)?;
         let solved = topp3_ultrafast(&robot.constraints, interval, &a_reference, &options.solver)?;
         let mut profile = solved.profile;
@@ -2007,7 +2071,7 @@ pub fn plan_ultrafast_with_stations(
                 time_scale,
                 usage,
                 iterations,
-                passes: pass + 1,
+                passes: solves,
             });
         } else if let Some(plan) = best.as_mut() {
             plan.iterations = iterations;
@@ -2028,5 +2092,44 @@ pub fn plan_ultrafast_with_stations(
             keep_q[n - 1] *= left;
         }
     }
-    best.ok_or_else(|| CoppError::Other(PLAN.into(), "no plan was produced".into()))
+    let mut plan =
+        best.ok_or_else(|| CoppError::Other(PLAN.into(), "no plan was produced".into()))?;
+    plan.passes = solves;
+    // Final check of the delivered motion with more samples in every interval. The passes
+    // above sample only the intervals that came close to deciding the time scale densely, so a
+    // peak between the samples of another interval can still exceed a limit, mostly on coarse
+    // stations.
+    if options.subsamples < FINAL_SUBSAMPLES {
+        let dense = limit_usage(path, &plan.s, &plan.profile, limits, FINAL_SUBSAMPLES)?;
+        let usage = LimitUsage {
+            velocity: plan.usage.velocity.max(dense.velocity),
+            acceleration: plan.usage.acceleration.max(dense.acceleration),
+            jerk: plan.usage.jerk.max(dense.jerk),
+        };
+        let stretch = LimitUsage {
+            velocity: usage.velocity / keep,
+            acceleration: usage.acceleration / keep,
+            jerk: usage.jerk / keep,
+        }
+        .time_scale();
+        if stretch > 1.0 && stretch.is_finite() {
+            let inv2 = 1.0 / (stretch * stretch);
+            for v in plan.profile.a.iter_mut().chain(plan.profile.b.iter_mut()) {
+                *v *= inv2;
+            }
+            for t in plan.t_s.iter_mut() {
+                *t *= stretch;
+            }
+            plan.duration *= stretch;
+            plan.time_scale *= stretch;
+            plan.usage = LimitUsage {
+                velocity: usage.velocity / stretch,
+                acceleration: usage.acceleration * inv2,
+                jerk: usage.jerk * inv2 / stretch,
+            };
+        } else {
+            plan.usage = usage;
+        }
+    }
+    Ok(plan)
 }

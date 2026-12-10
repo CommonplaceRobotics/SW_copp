@@ -14,6 +14,7 @@ fn build_cpp_bridge() {
         .file("bindings/cpp/src/clarabel.cpp")
         .file("bindings/cpp/src/copp2_socp.cpp")
         .file("bindings/cpp/src/topp3.cpp")
+        .file("bindings/cpp/src/topp3_ultrafast.cpp")
         .include("bindings/cpp/include")
         .define("COPP_CPP_BUILDING_LIBRARY", None)
         .std("c++17")
@@ -37,6 +38,7 @@ fn build_cpp_bridge() {
     println!("cargo:rerun-if-changed=bindings/cpp/include/copp/solver/topp3.hpp");
     println!("cargo:rerun-if-changed=bindings/cpp/include/copp/solver/topp3_lp.hpp");
     println!("cargo:rerun-if-changed=bindings/cpp/include/copp/solver/topp3_socp.hpp");
+    println!("cargo:rerun-if-changed=bindings/cpp/include/copp/solver/topp3_ultrafast.hpp");
     println!("cargo:rerun-if-changed=bindings/cpp/src/clarabel.cpp");
     println!("cargo:rerun-if-changed=bindings/cpp/src/core.cpp");
     println!("cargo:rerun-if-changed=bindings/cpp/src/copp2_socp.cpp");
@@ -45,4 +47,5 @@ fn build_cpp_bridge() {
     println!("cargo:rerun-if-changed=bindings/cpp/src/robot.cpp");
     println!("cargo:rerun-if-changed=bindings/cpp/src/topp2_ra.cpp");
     println!("cargo:rerun-if-changed=bindings/cpp/src/topp3.cpp");
+    println!("cargo:rerun-if-changed=bindings/cpp/src/topp3_ultrafast.cpp");
 }

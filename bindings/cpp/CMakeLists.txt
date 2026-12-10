@@ -35,6 +35,7 @@ set(COPP_CPP_FACADE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/src/clarabel.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/copp2_socp.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/topp3.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/topp3_ultrafast.cpp"
 )
 
 if(COPP_INSTALL_C_ABI_TARGET)
@@ -238,6 +239,7 @@ if(COPP_BUILD_CPP_TESTS)
     add_copp_cpp_test(test_topp3_linearization_mode tests/test_topp3_linearization_mode.cpp)
     add_copp_cpp_test(test_topp3_lp tests/test_topp3_lp.cpp)
     add_copp_cpp_test(test_topp3_socp tests/test_topp3_socp.cpp)
+    add_copp_cpp_test(test_topp3_ultrafast tests/test_topp3_ultrafast.cpp)
     add_copp_cpp_test(test_copp3_socp tests/test_copp3_socp.cpp)
     add_copp_cpp_test(test_path tests/test_path.cpp)
     add_copp_cpp_test(test_path_fitting tests/test_path_fitting.cpp)
@@ -257,6 +259,7 @@ if(COPP_BUILD_CPP_EXAMPLES)
     add_copp_cpp_example(example_robot_inverse_dynamics examples/robot_inverse_dynamics.cpp)
     add_copp_cpp_example(example_topp3_lp examples/topp3_lp.cpp)
     add_copp_cpp_example(example_topp3_socp examples/topp3_socp.cpp)
+    add_copp_cpp_example(example_topp3_ultrafast examples/topp3_ultrafast.cpp)
     add_copp_cpp_example(example_copp3_socp examples/copp3_socp.cpp)
 endif()
 

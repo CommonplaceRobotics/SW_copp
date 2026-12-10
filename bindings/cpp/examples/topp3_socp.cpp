@@ -12,9 +12,9 @@
 int main()
 {
     // Step 1: Minimal one-dimensional constraint setup.
-    std::vector<double> s{0.0, 0.5, 1.0};
-    std::vector<double> amax{1.0, 1.0, 1.0};
-    std::vector<double> a0{0.25, 0.25, 0.25};
+    std::vector<double> s{0.0, 0.25, 0.5, 0.75, 1.0};
+    std::vector<double> amax{1.0, 1.0, 1.0, 1.0, 1.0};
+    std::vector<double> a0{0.25, 0.25, 0.25, 0.25, 0.25};
 
     copp::Constraints constraints(1, s.size());
     constraints.append_s(s)

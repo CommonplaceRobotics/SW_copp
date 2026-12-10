@@ -278,5 +278,46 @@ fn rejects_invalid_input() -> Result<(), CoppError> {
     assert!(plan_ultrafast(&path, &bad, &Default::default()).is_err());
     let bad = AxisLimits::symmetric(&[1.0, -1.0, 1.0], &[1.0; 3], &[1.0; 3]);
     assert!(plan_ultrafast(&path, &bad, &Default::default()).is_err());
+
+    // Counts far out of range are errors, not overflows or huge allocations.
+    for num_stationary in [
+        (usize::MAX, 1),
+        (usize::MAX - 1, 2),
+        (usize::MAX, usize::MAX),
+    ] {
+        let options = Topp3UltrafastOptions {
+            num_stationary,
+            ..Default::default()
+        };
+        assert!(topp3_ultrafast(&robot.constraints, (0, n - 1), &reference, &options).is_err());
+    }
+    let mut nan_reference = reference.clone();
+    nan_reference[7] = f64::NAN;
+    assert!(topp3_ultrafast(&robot.constraints, (0, n - 1), &nan_reference, &options).is_err());
+    let limits = AxisLimits::symmetric(&[1.0; 3], &[1.0; 3], &[1.0; 3]);
+    let plan_with = |change: fn(&mut UltrafastPlanOptions)| {
+        let mut options = UltrafastPlanOptions::default();
+        change(&mut options);
+        plan_ultrafast(&path, &limits, &options)
+    };
+    let plan = plan_with(|_| {})?;
+    assert!(plan_with(|o| o.stations = usize::MAX).is_err());
+    assert!(plan_with(|o| o.subsamples = usize::MAX).is_err());
+    assert!(plan_with(|o| o.correction_passes = usize::MAX).is_err());
+    assert!(plan_with(|o| o.correction_threshold = -1.0).is_err());
+    assert!(plan_with(|o| o.correction_threshold = f64::NAN).is_err());
+
+    // The limit check rejects what it cannot judge.
+    assert!(limit_usage(&path, &plan.s, &plan.profile, &limits, 4).is_ok());
+    assert!(limit_usage(&path, &plan.s, &plan.profile, &limits, usize::MAX).is_err());
+    let mut profile = plan.profile.clone();
+    profile.num_stationary = (usize::MAX, 1);
+    assert!(limit_usage(&path, &plan.s, &profile, &limits, 4).is_err());
+    let mut profile = plan.profile.clone();
+    profile.a[20] = f64::NAN;
+    assert!(limit_usage(&path, &plan.s, &profile, &limits, 4).is_err());
+    let mut s = plan.s.clone();
+    s[20] = s[21];
+    assert!(limit_usage(&path, &s, &plan.profile, &limits, 4).is_err());
     Ok(())
 }

@@ -12,9 +12,9 @@
 int main()
 {
     // Step 1: Minimal raw constraints: station grid plus first-order bound.
-    std::vector<double> s{0.0, 0.5, 1.0};
-    std::vector<double> amax{1.0, 1.0, 1.0};
-    std::vector<double> a_linearization{0.25, 0.25, 0.25};
+    std::vector<double> s{0.0, 0.25, 0.5, 0.75, 1.0};
+    std::vector<double> amax{1.0, 1.0, 1.0, 1.0, 1.0};
+    std::vector<double> a_linearization{0.25, 0.25, 0.25, 0.25, 0.25};
 
     copp::Robot robot(1, s.size());
     robot.append_s(s);

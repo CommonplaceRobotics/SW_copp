@@ -16,6 +16,7 @@
 #include <copp/solver/topp3.hpp>
 #include <copp/solver/topp3_lp.hpp>
 #include <copp/solver/topp3_socp.hpp>
+#include <copp/solver/topp3_ultrafast.hpp>
 
 int main()
 {

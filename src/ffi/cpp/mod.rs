@@ -183,6 +183,44 @@ pub mod ffi {
         exceed_3order: f64,
     }
 
+    /// Internal options of the ultrafast TOPP3 solve.
+    ///
+    /// Fields mirror Rust `Topp3UltrafastOptions` and public C++
+    /// `copp::solver::topp3_ultrafast::SolverOptions`; `num_stationary` is
+    /// split into its start and end counts.
+    struct UltrafastSolverOptionsBridge {
+        max_iter: usize,
+        tol_rel: f64,
+        num_stationary_start: usize,
+        num_stationary_end: usize,
+        step_fraction: f64,
+        gap_start: f64,
+        centering_min: f64,
+        portable_kernels: bool,
+    }
+
+    /// Internal options of the ultrafast planner.
+    ///
+    /// Fields mirror Rust `UltrafastPlanOptions` and public C++
+    /// `copp::solver::topp3_ultrafast::PlanOptions`.
+    struct UltrafastPlanOptionsBridge {
+        stations: usize,
+        subsamples: usize,
+        limit_margin: f64,
+        time_grading: f64,
+        correction_passes: usize,
+        correction_threshold: f64,
+        solver: UltrafastSolverOptionsBridge,
+    }
+
+    /// Internal limit ratios returned by `ultrafast_limit_usage` and the
+    /// ultrafast planner. Fields mirror Rust `LimitUsage`.
+    struct LimitUsageBridge {
+        velocity: f64,
+        acceleration: f64,
+        jerk: f64,
+    }
+
     // C++ callback objects owned by Rust-side path/robot wrappers.
     //
     // These are declared as opaque generated bridge types. Their concrete
@@ -272,6 +310,8 @@ pub mod ffi {
         type Topp3SolverResult;
         type TimeProfile2Result;
         type VecF64Result;
+        type UltrafastPlanResult;
+        type UltrafastSolveResult;
 
         // Return the Rust crate version string used by `copp::version()`.
         fn version() -> &'static str;
@@ -774,6 +814,88 @@ pub mod ffi {
             is_negative: bool,
         ) -> Result<()>;
 
+        // -----------------------------------------------------------------
+        // Ultrafast TOPP3 solver and planner.
+        //
+        // Axis limits travel as six borrowed slices of length `path.dim()`
+        // (upper limits positive, lower limits negative). Options travel by
+        // value; Rust validates them. Results are boxed opaque objects that
+        // `bindings/cpp/src/topp3_ultrafast.cpp` copies immediately.
+        // -----------------------------------------------------------------
+        // Copy Rust-side planner defaults (including the nested solver defaults).
+        fn ultrafast_default_plan_options() -> UltrafastPlanOptionsBridge;
+        // Plan a rest-to-rest motion on stations chosen by the planner.
+        fn ultrafast_plan(
+            self: &PathHandle,
+            vel_max: &[f64],
+            vel_min: &[f64],
+            acc_max: &[f64],
+            acc_min: &[f64],
+            jerk_max: &[f64],
+            jerk_min: &[f64],
+            options: UltrafastPlanOptionsBridge,
+        ) -> Result<Box<UltrafastPlanResult>>;
+        // Plan a rest-to-rest motion on caller-chosen stations; `options.stations` is ignored.
+        fn ultrafast_plan_with_stations(
+            self: &PathHandle,
+            vel_max: &[f64],
+            vel_min: &[f64],
+            acc_max: &[f64],
+            acc_min: &[f64],
+            jerk_max: &[f64],
+            jerk_min: &[f64],
+            stations: &[f64],
+            options: UltrafastPlanOptionsBridge,
+        ) -> Result<Box<UltrafastPlanResult>>;
+        // Largest velocity, acceleration and jerk ratios of the motion `(s, a, b)` on the path.
+        fn ultrafast_limit_usage(
+            self: &PathHandle,
+            s: &[f64],
+            a: &[f64],
+            b: &[f64],
+            num_stationary_start: usize,
+            num_stationary_end: usize,
+            vel_max: &[f64],
+            vel_min: &[f64],
+            acc_max: &[f64],
+            acc_min: &[f64],
+            jerk_max: &[f64],
+            jerk_min: &[f64],
+            subsamples: usize,
+        ) -> Result<LimitUsageBridge>;
+        // Low-level rest-to-rest solve on the closed station interval of a constraint buffer.
+        fn topp3_ultrafast_solve(
+            self: &RobotHandle,
+            idx_s_start: usize,
+            idx_s_final: usize,
+            a_reference: &[f64],
+            options: UltrafastSolverOptionsBridge,
+        ) -> Result<Box<UltrafastSolveResult>>;
+
+        // Borrow ultrafast planner fields.
+        fn s(self: &UltrafastPlanResult) -> &[f64];
+        fn profile_a(self: &UltrafastPlanResult) -> &[f64];
+        fn profile_b(self: &UltrafastPlanResult) -> &[f64];
+        fn profile_num_stationary_start(self: &UltrafastPlanResult) -> usize;
+        fn profile_num_stationary_end(self: &UltrafastPlanResult) -> usize;
+        fn t_s(self: &UltrafastPlanResult) -> &[f64];
+        fn duration(self: &UltrafastPlanResult) -> f64;
+        fn time_scale(self: &UltrafastPlanResult) -> f64;
+        fn usage(self: &UltrafastPlanResult) -> LimitUsageBridge;
+        fn iterations(self: &UltrafastPlanResult) -> usize;
+        fn passes(self: &UltrafastPlanResult) -> usize;
+
+        // Borrow ultrafast solver fields. `status` uses `0 = Converged`,
+        // `1 = MaxIterations`.
+        fn profile_a(self: &UltrafastSolveResult) -> &[f64];
+        fn profile_b(self: &UltrafastSolveResult) -> &[f64];
+        fn profile_num_stationary_start(self: &UltrafastSolveResult) -> usize;
+        fn profile_num_stationary_end(self: &UltrafastSolveResult) -> usize;
+        fn time(self: &UltrafastSolveResult) -> f64;
+        fn iterations(self: &UltrafastSolveResult) -> usize;
+        fn gap_rel(self: &UltrafastSolveResult) -> f64;
+        fn status(self: &UltrafastSolveResult) -> u8;
+
         // Borrow a generic vector result.
         fn values(self: &VecF64Result) -> &[f64];
         // Borrow second-order reachable interval arrays.
@@ -824,6 +946,11 @@ pub mod ffi {
 use crate::copp::constraints::ModePopConstraints;
 use crate::copp::copp2::opt2::copp2_socp::objective_value_copp2_opt;
 use crate::copp::copp3::opt3::copp3_socp::objective_value_copp3_opt;
+use crate::copp::copp3::stable::topp3_ultrafast::{
+    AxisLimits, LimitUsage, Topp3UltrafastOptions, Topp3UltrafastResult, Topp3UltrafastStatus,
+    UltrafastPlan, UltrafastPlanOptions, limit_usage, plan_ultrafast, plan_ultrafast_with_stations,
+    topp3_ultrafast,
+};
 use crate::copp::{ClarabelOptionsBuilder, CoppObjective, InterpolationMode};
 use crate::path::{
     OutOfRangeMode, Path, SmoothingConfig, SmoothingReport, SmoothingTolerance, SplineConfig,
@@ -1173,6 +1300,19 @@ pub struct RobotHandle {
 /// dropped right after conversion.
 pub struct VecF64Result {
     values: Vec<f64>,
+}
+
+/// Owned result of the ultrafast planner (`plan_ultrafast`).
+///
+/// The C++ facade copies every slice into
+/// `copp::solver::topp3_ultrafast::Plan` immediately.
+pub struct UltrafastPlanResult {
+    inner: UltrafastPlan,
+}
+
+/// Owned result of the low-level ultrafast TOPP3 solve (`topp3_ultrafast`).
+pub struct UltrafastSolveResult {
+    inner: Topp3UltrafastResult,
 }
 
 /// Owned reachable-set result returned to the C++ solver facade.
@@ -2092,6 +2232,89 @@ fn clarabel_default_options() -> ffi::ClarabelOptionsBridge {
     clarabel_options_to_bridge(&options)
 }
 
+/// Convert bridge solver options into Rust `Topp3UltrafastOptions`.
+fn ultrafast_solver_options_from_bridge(
+    options: &ffi::UltrafastSolverOptionsBridge,
+) -> Topp3UltrafastOptions {
+    Topp3UltrafastOptions {
+        max_iter: options.max_iter,
+        tol_rel: options.tol_rel,
+        num_stationary: (options.num_stationary_start, options.num_stationary_end),
+        step_fraction: options.step_fraction,
+        gap_start: options.gap_start,
+        centering_min: options.centering_min,
+        portable_kernels: options.portable_kernels,
+    }
+}
+
+/// Convert bridge planner options into Rust `UltrafastPlanOptions`.
+fn ultrafast_plan_options_from_bridge(
+    options: &ffi::UltrafastPlanOptionsBridge,
+) -> UltrafastPlanOptions {
+    UltrafastPlanOptions {
+        stations: options.stations,
+        subsamples: options.subsamples,
+        limit_margin: options.limit_margin,
+        time_grading: options.time_grading,
+        correction_passes: options.correction_passes,
+        correction_threshold: options.correction_threshold,
+        solver: ultrafast_solver_options_from_bridge(&options.solver),
+    }
+}
+
+/// Copy the six borrowed limit slices into Rust `AxisLimits`.
+///
+/// Lengths and signs are validated by the Rust planner against the path
+/// dimension, so a wrong length becomes a bridge error instead of a panic.
+fn axis_limits_from_bridge(
+    vel_max: &[f64],
+    vel_min: &[f64],
+    acc_max: &[f64],
+    acc_min: &[f64],
+    jerk_max: &[f64],
+    jerk_min: &[f64],
+) -> AxisLimits {
+    AxisLimits {
+        vel_max: vel_max.to_vec(),
+        vel_min: vel_min.to_vec(),
+        acc_max: acc_max.to_vec(),
+        acc_min: acc_min.to_vec(),
+        jerk_max: jerk_max.to_vec(),
+        jerk_min: jerk_min.to_vec(),
+    }
+}
+
+fn limit_usage_to_bridge(usage: LimitUsage) -> ffi::LimitUsageBridge {
+    ffi::LimitUsageBridge {
+        velocity: usage.velocity,
+        acceleration: usage.acceleration,
+        jerk: usage.jerk,
+    }
+}
+
+/// Return Rust-side ultrafast planner defaults in bridge form.
+fn ultrafast_default_plan_options() -> ffi::UltrafastPlanOptionsBridge {
+    let options = UltrafastPlanOptions::default();
+    ffi::UltrafastPlanOptionsBridge {
+        stations: options.stations,
+        subsamples: options.subsamples,
+        limit_margin: options.limit_margin,
+        time_grading: options.time_grading,
+        correction_passes: options.correction_passes,
+        correction_threshold: options.correction_threshold,
+        solver: ffi::UltrafastSolverOptionsBridge {
+            max_iter: options.solver.max_iter,
+            tol_rel: options.solver.tol_rel,
+            num_stationary_start: options.solver.num_stationary.0,
+            num_stationary_end: options.solver.num_stationary.1,
+            step_fraction: options.solver.step_fraction,
+            gap_start: options.solver.gap_start,
+            centering_min: options.solver.centering_min,
+            portable_kernels: options.solver.portable_kernels,
+        },
+    }
+}
+
 /// Dispatch one physical limit family to the corresponding Rust robot method.
 ///
 /// `kind` is a private bridge enum:
@@ -2208,6 +2431,73 @@ impl PathHandle {
             ddq: ddq.as_slice().to_vec(),
             dddq: dddq.as_slice().to_vec(),
         }))
+    }
+
+    /// Plan a rest-to-rest motion with the ultrafast planner on its own stations.
+    fn ultrafast_plan(
+        &self,
+        vel_max: &[f64],
+        vel_min: &[f64],
+        acc_max: &[f64],
+        acc_min: &[f64],
+        jerk_max: &[f64],
+        jerk_min: &[f64],
+        options: ffi::UltrafastPlanOptionsBridge,
+    ) -> Result<Box<UltrafastPlanResult>, String> {
+        let limits =
+            axis_limits_from_bridge(vel_max, vel_min, acc_max, acc_min, jerk_max, jerk_min);
+        let options = ultrafast_plan_options_from_bridge(&options);
+        plan_ultrafast(&self.inner, &limits, &options)
+            .map(|inner| Box::new(UltrafastPlanResult { inner }))
+            .map_err(|error| error.to_string())
+    }
+
+    /// Plan a rest-to-rest motion with the ultrafast planner on caller-chosen stations.
+    fn ultrafast_plan_with_stations(
+        &self,
+        vel_max: &[f64],
+        vel_min: &[f64],
+        acc_max: &[f64],
+        acc_min: &[f64],
+        jerk_max: &[f64],
+        jerk_min: &[f64],
+        stations: &[f64],
+        options: ffi::UltrafastPlanOptionsBridge,
+    ) -> Result<Box<UltrafastPlanResult>, String> {
+        let limits =
+            axis_limits_from_bridge(vel_max, vel_min, acc_max, acc_min, jerk_max, jerk_min);
+        let options = ultrafast_plan_options_from_bridge(&options);
+        plan_ultrafast_with_stations(&self.inner, &limits, stations.to_vec(), &options)
+            .map(|inner| Box::new(UltrafastPlanResult { inner }))
+            .map_err(|error| error.to_string())
+    }
+
+    /// Evaluate the motion of a third-order profile against per-axis limits.
+    fn ultrafast_limit_usage(
+        &self,
+        s: &[f64],
+        a: &[f64],
+        b: &[f64],
+        num_stationary_start: usize,
+        num_stationary_end: usize,
+        vel_max: &[f64],
+        vel_min: &[f64],
+        acc_max: &[f64],
+        acc_min: &[f64],
+        jerk_max: &[f64],
+        jerk_min: &[f64],
+        subsamples: usize,
+    ) -> Result<ffi::LimitUsageBridge, String> {
+        let limits =
+            axis_limits_from_bridge(vel_max, vel_min, acc_max, acc_min, jerk_max, jerk_min);
+        let profile = crate::copp::copp3::Topp3Profile::new(
+            a.to_vec(),
+            b.to_vec(),
+            (num_stationary_start, num_stationary_end),
+        );
+        limit_usage(&self.inner, s, &profile, &limits, subsamples)
+            .map(limit_usage_to_bridge)
+            .map_err(|error| error.to_string())
     }
 
     fn smoothing_report(&self) -> Box<SmoothingReportResult> {
@@ -2976,6 +3266,25 @@ impl RobotHandle {
             .map_err(|error| error.to_string())
     }
 
+    /// Solve rest-to-rest TOPP3 with the ultrafast interior-point method.
+    fn topp3_ultrafast_solve(
+        &self,
+        idx_s_start: usize,
+        idx_s_final: usize,
+        a_reference: &[f64],
+        options: ffi::UltrafastSolverOptionsBridge,
+    ) -> Result<Box<UltrafastSolveResult>, String> {
+        let options = ultrafast_solver_options_from_bridge(&options);
+        topp3_ultrafast(
+            &self.inner.constraints,
+            (idx_s_start, idx_s_final),
+            a_reference,
+            &options,
+        )
+        .map(|inner| Box::new(UltrafastSolveResult { inner }))
+        .map_err(|error| error.to_string())
+    }
+
     /// Sample a bridge path and store derivatives up to second order.
     fn set_q_from_path_2nd(
         &mut self,
@@ -3274,6 +3583,93 @@ impl Profile3rdResult {
     /// Number of stationary intervals at the end of the profile.
     fn num_stationary_end(&self) -> usize {
         self.num_stationary.1
+    }
+}
+
+impl UltrafastPlanResult {
+    /// Stations of the path parameter.
+    fn s(&self) -> &[f64] {
+        &self.inner.s
+    }
+
+    fn profile_a(&self) -> &[f64] {
+        &self.inner.profile.a
+    }
+
+    fn profile_b(&self) -> &[f64] {
+        &self.inner.profile.b
+    }
+
+    fn profile_num_stationary_start(&self) -> usize {
+        self.inner.profile.num_stationary.0
+    }
+
+    fn profile_num_stationary_end(&self) -> usize {
+        self.inner.profile.num_stationary.1
+    }
+
+    /// Time at which each station is reached.
+    fn t_s(&self) -> &[f64] {
+        &self.inner.t_s
+    }
+
+    fn duration(&self) -> f64 {
+        self.inner.duration
+    }
+
+    fn time_scale(&self) -> f64 {
+        self.inner.time_scale
+    }
+
+    fn usage(&self) -> ffi::LimitUsageBridge {
+        limit_usage_to_bridge(self.inner.usage)
+    }
+
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+
+    fn passes(&self) -> usize {
+        self.inner.passes
+    }
+}
+
+impl UltrafastSolveResult {
+    fn profile_a(&self) -> &[f64] {
+        &self.inner.profile.a
+    }
+
+    fn profile_b(&self) -> &[f64] {
+        &self.inner.profile.b
+    }
+
+    fn profile_num_stationary_start(&self) -> usize {
+        self.inner.profile.num_stationary.0
+    }
+
+    fn profile_num_stationary_end(&self) -> usize {
+        self.inner.profile.num_stationary.1
+    }
+
+    /// Traversal time of the discrete model.
+    fn time(&self) -> f64 {
+        self.inner.time
+    }
+
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+
+    fn gap_rel(&self) -> f64 {
+        self.inner.gap_rel
+    }
+
+    /// Bridge status code: `0 = Converged`, `1 = MaxIterations`.
+    fn status(&self) -> u8 {
+        match self.inner.status {
+            Topp3UltrafastStatus::Converged => 0,
+            Topp3UltrafastStatus::MaxIterations => 1,
+        }
     }
 }
 
@@ -4278,5 +4674,307 @@ mod tests {
             r.copp3_socp_solve_expert(0, &a, &b, z, z, z, z, 1, 1, f, &objectives, &[], clarabel())
                 .err(),
         );
+    }
+
+    /// Three-axis waypoint path used by the ultrafast smoke tests.
+    fn ultrafast_test_path() -> Box<PathHandle> {
+        let waypoints = [
+            0.0, 0.0, 0.0, //
+            0.4, 0.3, -0.2, //
+            0.9, 0.2, 0.1, //
+            1.2, -0.4, 0.5, //
+            1.0, -0.8, 0.3, //
+            0.5, -0.5, 0.0,
+        ];
+        path_from_waypoints(
+            &waypoints,
+            3,
+            6,
+            3,
+            5,
+            0.0,
+            1.0,
+            0,
+            &[],
+            0,
+            0,
+            0,
+            &[],
+            0,
+            0,
+            0,
+        )
+        .unwrap()
+    }
+
+    /// Test purpose: the bridge defaults mirror the Rust option defaults that
+    /// the public C++ `SolverOptions` / `PlanOptions` structs repeat.
+    #[test]
+    fn ultrafast_default_options_smoke() {
+        let options = ultrafast_default_plan_options();
+        assert_eq!(options.stations, 201);
+        assert_eq!(options.subsamples, 2);
+        assert_eq!(options.limit_margin, 1.0e-3);
+        assert_eq!(options.time_grading, 0.8);
+        assert_eq!(options.correction_passes, 2);
+        assert_eq!(options.correction_threshold, 2.0e-3);
+        assert_eq!(options.solver.max_iter, 60);
+        assert_eq!(options.solver.tol_rel, 1.0e-4);
+        assert_eq!(options.solver.num_stationary_start, 1);
+        assert_eq!(options.solver.num_stationary_end, 1);
+        assert_eq!(options.solver.step_fraction, 0.99);
+        assert_eq!(options.solver.gap_start, 10.0);
+        assert_eq!(options.solver.centering_min, 0.3);
+        assert!(!options.solver.portable_kernels);
+    }
+
+    /// Test purpose: plan a motion through the bridge, re-check the limits
+    /// with an independent `ultrafast_limit_usage` call, and verify that
+    /// invalid limits, stations and profiles become bridge errors.
+    #[test]
+    fn ultrafast_plan_smoke() {
+        let path = ultrafast_test_path();
+        let (vel, acc, jerk) = ([1.0, 1.5, 2.0], [4.0, 5.0, 6.0], [40.0, 50.0, 60.0]);
+        let neg = |v: &[f64; 3]| v.map(|x| -x);
+        let (vel_min, acc_min, jerk_min) = (neg(&vel), neg(&acc), neg(&jerk));
+
+        let plan = path
+            .ultrafast_plan(
+                &vel,
+                &vel_min,
+                &acc,
+                &acc_min,
+                &jerk,
+                &jerk_min,
+                ultrafast_default_plan_options(),
+            )
+            .unwrap();
+        let n = plan.s().len();
+        assert_eq!(n, 201);
+        assert_eq!(plan.profile_a().len(), n);
+        assert_eq!(plan.profile_b().len(), n);
+        assert_eq!(plan.t_s().len(), n);
+        assert!(plan.duration() > 0.0 && plan.duration().is_finite());
+        assert!((plan.t_s()[n - 1] - plan.duration()).abs() <= 1.0e-12 * plan.duration());
+        assert!(plan.time_scale() > 0.0);
+        assert!(plan.iterations() > 0);
+        assert!(plan.passes() >= 1);
+        let reported = plan.usage();
+        assert!(reported.velocity <= 1.0 && reported.acceleration <= 1.0 && reported.jerk <= 1.0);
+
+        let usage = path
+            .ultrafast_limit_usage(
+                plan.s(),
+                plan.profile_a(),
+                plan.profile_b(),
+                plan.profile_num_stationary_start(),
+                plan.profile_num_stationary_end(),
+                &vel,
+                &vel_min,
+                &acc,
+                &acc_min,
+                &jerk,
+                &jerk_min,
+                32,
+            )
+            .unwrap();
+        assert!(usage.velocity <= 1.0, "{}", usage.velocity);
+        assert!(usage.acceleration <= 1.0, "{}", usage.acceleration);
+        assert!(usage.jerk <= 1.0, "{}", usage.jerk);
+        assert!(usage.velocity.max(usage.acceleration).max(usage.jerk) > 0.5);
+
+        let stations = (0..41).map(|k| k as f64 / 40.0).collect::<Vec<_>>();
+        let on_stations = path
+            .ultrafast_plan_with_stations(
+                &vel,
+                &vel_min,
+                &acc,
+                &acc_min,
+                &jerk,
+                &jerk_min,
+                &stations,
+                ultrafast_default_plan_options(),
+            )
+            .unwrap();
+        assert_eq!(on_stations.s(), stations.as_slice());
+        assert!(on_stations.duration() > 0.0);
+
+        // Wrong limit length.
+        assert!(
+            path.ultrafast_plan(
+                &vel[..2],
+                &vel_min,
+                &acc,
+                &acc_min,
+                &jerk,
+                &jerk_min,
+                ultrafast_default_plan_options(),
+            )
+            .is_err()
+        );
+        // Too few, unordered and non-finite stations.
+        let mut unordered = stations.clone();
+        unordered.swap(3, 4);
+        let mut non_finite = stations.clone();
+        non_finite[5] = f64::NAN;
+        for bad in [&stations[..7], unordered.as_slice(), non_finite.as_slice()] {
+            assert!(
+                path.ultrafast_plan_with_stations(
+                    &vel,
+                    &vel_min,
+                    &acc,
+                    &acc_min,
+                    &jerk,
+                    &jerk_min,
+                    bad,
+                    ultrafast_default_plan_options(),
+                )
+                .is_err()
+            );
+        }
+        // Too few planner stations.
+        let mut options = ultrafast_default_plan_options();
+        options.stations = 7;
+        assert!(
+            path.ultrafast_plan(&vel, &vel_min, &acc, &acc_min, &jerk, &jerk_min, options)
+                .is_err()
+        );
+        // Profile and stations disagree in length.
+        assert!(
+            path.ultrafast_limit_usage(
+                plan.s(),
+                &plan.profile_a()[..n - 1],
+                plan.profile_b(),
+                1,
+                1,
+                &vel,
+                &vel_min,
+                &acc,
+                &acc_min,
+                &jerk,
+                &jerk_min,
+                32,
+            )
+            .is_err()
+        );
+        // Sizes far out of range are errors, not panics across the bridge.
+        let usage_with = |ns: (usize, usize), subsamples: usize| {
+            path.ultrafast_limit_usage(
+                plan.s(),
+                plan.profile_a(),
+                plan.profile_b(),
+                ns.0,
+                ns.1,
+                &vel,
+                &vel_min,
+                &acc,
+                &acc_min,
+                &jerk,
+                &jerk_min,
+                subsamples,
+            )
+        };
+        assert!(usage_with((1, 1), 4).is_ok());
+        assert!(usage_with((usize::MAX, 1), 4).is_err());
+        assert!(usage_with((usize::MAX - 1, 2), 4).is_err());
+        assert!(usage_with((1, 1), usize::MAX).is_err());
+        assert!(usage_with((1, 1), usize::MAX / 100).is_err());
+        let plan_with = |change: fn(&mut ffi::UltrafastPlanOptionsBridge)| {
+            let mut options = ultrafast_default_plan_options();
+            change(&mut options);
+            path.ultrafast_plan(&vel, &vel_min, &acc, &acc_min, &jerk, &jerk_min, options)
+        };
+        assert!(plan_with(|_| {}).is_ok());
+        assert!(plan_with(|o| o.stations = usize::MAX).is_err());
+        assert!(plan_with(|o| o.stations = usize::MAX / 8).is_err());
+        assert!(plan_with(|o| o.subsamples = usize::MAX).is_err());
+        assert!(plan_with(|o| o.correction_passes = usize::MAX).is_err());
+        assert!(plan_with(|o| o.correction_threshold = -1.0).is_err());
+        assert!(plan_with(|o| o.solver.num_stationary_start = usize::MAX).is_err());
+    }
+
+    /// Test purpose: run the low-level ultrafast solve on a robot constraint
+    /// buffer, check feasibility with `exceed_topp3`, and reject invalid
+    /// windows, references and options.
+    #[test]
+    fn topp3_ultrafast_solve_smoke() {
+        let n = 41;
+        let path = ultrafast_test_path();
+        let s = (0..n)
+            .map(|i| i as f64 / (n - 1) as f64)
+            .collect::<Vec<_>>();
+        let mut robot = robot_new(3, n).unwrap();
+        robot.append_s(&s).unwrap();
+        robot.set_q_from_path_3rd(&path, 0, n).unwrap();
+        let (upper, lower) = ([1.0, 1.5, 2.0], [-1.0, -1.5, -2.0]);
+        for kind in 0..3 {
+            robot
+                .add_limits_broadcast(kind, &upper, &lower, 0, n)
+                .unwrap();
+        }
+        let a_reference = robot
+            .topp2_ra_solve(0, n - 1, 0.0, 0.0, 1.0e-8, 1.0e-8, 1.0e-8, 0)
+            .unwrap();
+        let options = || ultrafast_default_plan_options().solver;
+
+        let result = robot
+            .topp3_ultrafast_solve(0, n - 1, a_reference.values(), options())
+            .unwrap();
+        assert_eq!(result.status(), 0);
+        assert_eq!(result.profile_a().len(), n);
+        assert_eq!(result.profile_b().len(), n);
+        assert_eq!(result.profile_num_stationary_start(), 1);
+        assert_eq!(result.profile_num_stationary_end(), 1);
+        assert!(result.time() > 0.0 && result.time().is_finite());
+        assert!(result.iterations() > 0);
+        assert!(result.gap_rel() <= 1.0e-4);
+        let exceed = robot.exceed_topp3(0, result.profile_a(), result.profile_b(), 1, 1);
+        assert!(exceed.exceed_1order <= 0.0);
+        assert!(exceed.exceed_2order <= 0.0);
+        assert!(exceed.exceed_3order <= 0.0);
+
+        // The iteration limit is reported through the status code.
+        let mut few_iterations = options();
+        few_iterations.max_iter = 3;
+        let limited = robot
+            .topp3_ultrafast_solve(0, n - 1, a_reference.values(), few_iterations)
+            .unwrap();
+        assert_eq!(limited.status(), 1);
+        assert_eq!(limited.iterations(), 3);
+        assert!(limited.time() > result.time());
+
+        // Unavailable window, short reference, invalid options.
+        assert!(
+            robot
+                .topp3_ultrafast_solve(0, n, a_reference.values(), options())
+                .is_err()
+        );
+        assert!(
+            robot
+                .topp3_ultrafast_solve(0, n - 1, &a_reference.values()[..n - 1], options())
+                .is_err()
+        );
+        let mut no_stationary = options();
+        no_stationary.num_stationary_start = 0;
+        assert!(
+            robot
+                .topp3_ultrafast_solve(0, n - 1, a_reference.values(), no_stationary)
+                .is_err()
+        );
+        // Stationary counts whose sum overflows are errors, not panics.
+        for (start, end) in [
+            (usize::MAX, 1),
+            (usize::MAX - 1, 2),
+            (usize::MAX, usize::MAX),
+        ] {
+            let mut huge = options();
+            huge.num_stationary_start = start;
+            huge.num_stationary_end = end;
+            assert!(
+                robot
+                    .topp3_ultrafast_solve(0, n - 1, a_reference.values(), huge)
+                    .is_err()
+            );
+        }
     }
 }
