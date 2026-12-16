@@ -490,7 +490,7 @@ mod tests {
     use crate::copp::{ClarabelOptions, ClarabelOptionsBuilder};
     use crate::path::{add_symmetric_axial_limits_for_test, lissajous_path_for_test};
     use crate::robot::robot_core::Robot;
-    use crate::solver::topp3_lp::topp3_lp;
+    use crate::solver::topp3_lp_optimized::topp3_lp;
     use core::f64;
     use nalgebra::DMatrix;
     use std::time::Instant;

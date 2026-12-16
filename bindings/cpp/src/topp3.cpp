@@ -11,7 +11,9 @@
 #include "copp/solver/copp3_socp.hpp"
 #include "copp/solver/topp3_fast.hpp"
 #include "copp/solver/topp3_lp.hpp"
+#include "copp/solver/topp3_lp_optimized.hpp"
 #include "copp/solver/topp3_socp.hpp"
+#include "copp/solver/topp3_socp_optimized.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -524,6 +526,92 @@ namespace copp::solver::topp3_socp
     }
 
 } // namespace copp::solver::topp3_socp
+
+namespace copp::solver::topp3_lp_optimized
+{
+
+    Profile3rd solve(const Problem &problem, const clarabel::Options &options)
+    {
+        auto *handle = checked_handle(problem.constraints());
+        auto profile = call_bridge([&]
+                                   { return handle->topp3_lp_optimized_solve(
+                                         problem.idx_s_start(),
+                                         to_rust_slice(problem.a_linearization()),
+                                         to_rust_slice(problem.b_linearization()),
+                                         problem.boundary().a_start,
+                                         problem.boundary().a_final,
+                                         problem.boundary().b_start,
+                                         problem.boundary().b_final,
+                                         problem.num_stationary_max().start,
+                                         problem.num_stationary_max().end,
+                                         problem.a_linearization_floor(),
+                                         to_bridge(options)); });
+        return copy_profile(profile);
+    }
+
+    Result solve_expert(const Problem &problem, const clarabel::Options &options)
+    {
+        auto *handle = checked_handle(problem.constraints());
+        auto result = call_bridge([&]
+                                  { return handle->topp3_lp_optimized_solve_expert(
+                                        problem.idx_s_start(),
+                                        to_rust_slice(problem.a_linearization()),
+                                        to_rust_slice(problem.b_linearization()),
+                                        problem.boundary().a_start,
+                                        problem.boundary().a_final,
+                                        problem.boundary().b_start,
+                                        problem.boundary().b_final,
+                                        problem.num_stationary_max().start,
+                                        problem.num_stationary_max().end,
+                                        problem.a_linearization_floor(),
+                                        to_bridge(options)); });
+        return copy_result(result);
+    }
+
+} // namespace copp::solver::topp3_lp_optimized
+
+namespace copp::solver::topp3_socp_optimized
+{
+
+    Profile3rd solve(const Problem &problem, const clarabel::Options &options)
+    {
+        auto *handle = checked_handle(problem.constraints());
+        auto profile = call_bridge([&]
+                                   { return handle->topp3_socp_optimized_solve(
+                                         problem.idx_s_start(),
+                                         to_rust_slice(problem.a_linearization()),
+                                         to_rust_slice(problem.b_linearization()),
+                                         problem.boundary().a_start,
+                                         problem.boundary().a_final,
+                                         problem.boundary().b_start,
+                                         problem.boundary().b_final,
+                                         problem.num_stationary_max().start,
+                                         problem.num_stationary_max().end,
+                                         problem.a_linearization_floor(),
+                                         to_bridge(options)); });
+        return copy_profile(profile);
+    }
+
+    Result solve_expert(const Problem &problem, const clarabel::Options &options)
+    {
+        auto *handle = checked_handle(problem.constraints());
+        auto result = call_bridge([&]
+                                  { return handle->topp3_socp_optimized_solve_expert(
+                                        problem.idx_s_start(),
+                                        to_rust_slice(problem.a_linearization()),
+                                        to_rust_slice(problem.b_linearization()),
+                                        problem.boundary().a_start,
+                                        problem.boundary().a_final,
+                                        problem.boundary().b_start,
+                                        problem.boundary().b_final,
+                                        problem.num_stationary_max().start,
+                                        problem.num_stationary_max().end,
+                                        problem.a_linearization_floor(),
+                                        to_bridge(options)); });
+        return copy_result(result);
+    }
+
+} // namespace copp::solver::topp3_socp_optimized
 
 namespace copp::solver::copp3_socp
 {

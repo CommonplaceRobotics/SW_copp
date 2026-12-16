@@ -141,6 +141,16 @@ pub mod solver {
     #[doc = include_str!("../examples/topp3_lp.rs")]
     /// ```
     pub mod topp3_lp {
+        pub use crate::copp::legacy_clarabel_backend::{
+            ClarabelOptions, ClarabelOptionsBuilder, clarabel_to_copp3_solution,
+        };
+        pub use crate::copp::copp3::opt3::legacy::topp3_lp::*;
+        pub use crate::copp::copp3::stable::topp3_lp::force_positive_a;
+        pub use crate::topp3_basic::*;
+    }
+
+    /// TOPP3-LP using the optimized, vendored Clarabel backend.
+    pub mod topp3_lp_optimized {
         pub use crate::copp::clarabel_backend::{
             ClarabelOptions, ClarabelOptionsBuilder, clarabel_to_copp3_solution,
         };
@@ -165,6 +175,16 @@ pub mod solver {
     #[doc = include_str!("../examples/topp3_socp.rs")]
     /// ```
     pub mod topp3_socp {
+        pub use crate::copp::legacy_clarabel_backend::{
+            ClarabelOptions, ClarabelOptionsBuilder, clarabel_to_copp3_solution,
+        };
+        pub use crate::copp::copp3::opt3::legacy::topp3_socp::*;
+        pub use crate::copp::copp3::stable::topp3_socp::force_positive_a;
+        pub use crate::topp3_basic::*;
+    }
+
+    /// TOPP3-SOCP using the optimized, vendored Clarabel backend.
+    pub mod topp3_socp_optimized {
         pub use crate::copp::clarabel_backend::{
             ClarabelOptions, ClarabelOptionsBuilder, clarabel_to_copp3_solution,
         };
@@ -262,5 +282,8 @@ pub mod prelude {
     };
 
     // 5. Solver submodule namespaces (for calling solver entry functions)
-    pub use crate::solver::{copp2_socp, copp3_socp, reach_set2, topp2_ra, topp3_lp, topp3_socp};
+    pub use crate::solver::{
+        copp2_socp, copp3_socp, reach_set2, topp2_ra, topp3_lp, topp3_lp_optimized, topp3_socp,
+        topp3_socp_optimized,
+    };
 }

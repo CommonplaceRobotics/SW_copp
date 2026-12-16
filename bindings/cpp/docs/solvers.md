@@ -13,9 +13,15 @@ and `solve` names when that is natural for C++.
 | `copp2_socp` | 2 | convex | Clarabel SOCP | conic formulation and diagnostics |
 | `topp3_lp` | 3 | time | Clarabel LP | linearized TOPP3 baseline |
 | `topp3_socp` | 3 | time | Clarabel SOCP | iterative convex refinement |
+| `topp3_lp_optimized` | 3 | time | tuned Clarabel LP | Claude-branch LP formulation and backend |
+| `topp3_socp_optimized` | 3 | time | tuned Clarabel SOCP | Claude-branch SOCP formulation and backend |
 | `topp3_fast` | 3 | time | controllable sets | fast rest-to-rest TOPP3 for time-critical use |
 | `topp3_ultrafast` | 3 | time | banded interior-point method | fast rest-to-rest planning |
 | `copp3_socp` | 3 | convex | Clarabel SOCP | third-order convex optimization |
+
+The original `topp3_lp` and `topp3_socp` keep the `main` implementations and
+use crates.io Clarabel. The `_optimized` variants include the additional
+Claude-branch solver changes and the separately versioned tuned Clarabel fork.
 
 ## TOPP2-RA
 

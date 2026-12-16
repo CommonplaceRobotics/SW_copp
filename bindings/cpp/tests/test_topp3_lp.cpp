@@ -82,6 +82,21 @@ int main()
         return fail("TOPP3-LP should not report COPP objective diagnostics");
     }
 
+    const auto optimized_profile =
+        copp::solver::topp3_lp_optimized::solve(problem, options);
+    if (optimized_profile.len() != s.size())
+    {
+        return fail("unexpected optimized TOPP3-LP profile length");
+    }
+    const auto optimized_expert =
+        copp::solver::topp3_lp_optimized::solve_expert(problem, options);
+    if (!accepted(optimized_expert.solver_status) ||
+        !optimized_expert.has_profile() ||
+        optimized_expert.profile->len() != s.size())
+    {
+        return fail("optimized TOPP3-LP expert solve did not return an accepted profile");
+    }
+
     const auto time = copp::interpolation::s_to_t_topp3(s, profile);
     if (!std::isfinite(time.t_final) || time.t_s.size() != s.size())
     {

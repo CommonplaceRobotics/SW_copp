@@ -19,5 +19,7 @@
 #include "copp/solver/topp3.hpp"
 #include "copp/solver/topp3_fast.hpp"
 #include "copp/solver/topp3_lp.hpp"
+#include "copp/solver/topp3_lp_optimized.hpp"
 #include "copp/solver/topp3_socp.hpp"
+#include "copp/solver/topp3_socp_optimized.hpp"
 #include "copp/solver/topp3_ultrafast.hpp"

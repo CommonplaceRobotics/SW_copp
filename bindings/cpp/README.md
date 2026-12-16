@@ -39,7 +39,7 @@ The algorithmic background, open-source algorithm availability, benchmark tables
 | Robot | station grids, path sampling, velocity/acceleration/jerk/torque limits, raw constraints, inverse-dynamics callbacks |
 | TOPP2 | `copp::solver::topp2_ra`, `copp::solver::reach_set2`, TOPP2 interpolation helpers |
 | COPP2 | `copp::solver::copp2_socp`, objective descriptors, expert results |
-| TOPP3 | `copp::solver::topp3_lp`, `copp::solver::topp3_socp`, `copp::solver::topp3_fast`, `copp::solver::topp3_ultrafast`, TOPP3 interpolation helpers |
+| TOPP3 | `copp::solver::topp3_lp`, `copp::solver::topp3_socp`, `copp::solver::topp3_lp_optimized`, `copp::solver::topp3_socp_optimized`, `copp::solver::topp3_fast`, `copp::solver::topp3_ultrafast`, TOPP3 interpolation helpers |
 | COPP3 | `copp::solver::copp3_socp`, objective descriptors, expert results |
 | Clarabel | raw `copp::clarabel::Settings`, `copp::clarabel::Options`, solver status, residuals, linear-solver information |
 | Eigen | optional adapters in `copp/eigen.hpp` for borrowing Eigen vectors/matrices and mapping returned `copp::Matrix` values |
@@ -73,7 +73,8 @@ cmake --build bindings/cpp/build --config Release
 ```
 
 This single COPP build includes the standard TOPP3 solvers as well as both
-`topp3_fast` and `topp3_ultrafast`; separate branch builds are not needed.
+`topp3_fast`, `topp3_ultrafast`, and Clarabel-backed `_optimized` LP/SOCP
+variants; separate branch builds are not needed.
 
 Build the C++ facade and export a separate C ABI target from the same CMake package. Use this when downstream consumers should also receive the C ABI target:
 
@@ -426,6 +427,8 @@ Raw constraints follow the Rust/Python mathematical convention:
 | `copp::solver::copp2_socp` | 2 | convex | Clarabel SOCP | conic optimization and expert diagnostics |
 | `copp::solver::topp3_lp` | 3 | time | Clarabel LP | linearized third-order baseline |
 | `copp::solver::topp3_socp` | 3 | time | Clarabel SOCP | iterative third-order convex refinement |
+| `copp::solver::topp3_lp_optimized` | 3 | time | tuned Clarabel LP | Claude-branch LP formulation and backend |
+| `copp::solver::topp3_socp_optimized` | 3 | time | tuned Clarabel SOCP | Claude-branch SOCP formulation and backend |
 | `copp::solver::topp3_ultrafast` | 3 | time | banded interior-point method | fast rest-to-rest planning from a path and per-axis limits |
 | `copp::solver::copp3_socp` | 3 | convex | Clarabel SOCP | third-order convex-objective conic optimization |
 
@@ -433,7 +436,12 @@ Raw constraints follow the Rust/Python mathematical convention:
 
 `copp2_socp` solves second-order convex-objective problems through Clarabel. Use `solve` for the accepted profile and `solve_expert` when application code needs solver status, residuals, raw vectors, objective value, or per-objective terms.
 
-`topp3_lp` and `topp3_socp` solve third-order time-optimal problems from the shared `copp::solver::topp3::Problem` descriptor. Both return `Profile3rd`; expert variants expose Clarabel diagnostics.
+`topp3_lp` and `topp3_socp` preserve the original `main` implementations and
+use the original crates.io Clarabel dependency. `topp3_lp_optimized` and
+`topp3_socp_optimized` use the tuned, separately versioned Clarabel fork and
+the additional solver changes. All four use the shared
+`copp::solver::topp3::Problem` descriptor, return `Profile3rd`, and expose
+Clarabel diagnostics through expert variants.
 
 `topp3_ultrafast` solves rest-to-rest third-order time-optimal problems without a conic solver and without a linearization profile. `plan` takes a `Path` and per-axis velocity, acceleration and jerk limits (`AxisLimits`) and returns a `Plan` with stations, a `Profile3rd`, the time of every station, the duration and the limit usage; `plan_with_stations` does the same on caller-chosen stations; `limit_usage` re-checks a motion on a finer sampling; `solve` is the low-level entry point on a `ConstraintsRef`.
 

@@ -17,6 +17,7 @@ use crate::copp::copp3::Topp3Profile;
 
 pub(crate) mod clarabel_constraints;
 pub(crate) mod copp3_socp;
+pub(crate) mod legacy;
 pub(crate) mod topp3_lp;
 pub(crate) mod topp3_socp;
 

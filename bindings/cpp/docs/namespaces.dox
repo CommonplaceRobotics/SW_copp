@@ -84,10 +84,22 @@
  */
 
 /**
+ * \namespace copp::solver::topp3_lp_optimized
+ * \brief Optimized third-order time-optimal Clarabel LP backend using the
+ * separately versioned tuned Clarabel fork.
+ */
+
+/**
  * \namespace copp::solver::topp3_socp
  * \brief Third-order time-optimal Clarabel SOCP backend, commonly used as an
  * iterative convex refinement by rebuilding the problem with the returned
  * `profile.a`.
+ */
+
+/**
+ * \namespace copp::solver::topp3_socp_optimized
+ * \brief Optimized third-order time-optimal Clarabel SOCP backend using the
+ * separately versioned tuned Clarabel fork.
  */
 
 /**

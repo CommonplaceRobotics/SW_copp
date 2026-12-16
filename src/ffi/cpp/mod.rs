@@ -707,6 +707,62 @@ pub mod ffi {
             a_linearization_floor: f64,
             options: ClarabelOptionsBridge,
         ) -> Result<Box<Topp3SolverResult>>;
+        fn topp3_lp_optimized_solve(
+            self: &mut RobotHandle,
+            idx_s_start: usize,
+            a_linearization: &[f64],
+            b_linearization: &[f64],
+            a_start: f64,
+            a_final: f64,
+            b_start: f64,
+            b_final: f64,
+            num_stationary_max_start: usize,
+            num_stationary_max_end: usize,
+            a_linearization_floor: f64,
+            options: ClarabelOptionsBridge,
+        ) -> Result<Box<Profile3rdResult>>;
+        fn topp3_lp_optimized_solve_expert(
+            self: &mut RobotHandle,
+            idx_s_start: usize,
+            a_linearization: &[f64],
+            b_linearization: &[f64],
+            a_start: f64,
+            a_final: f64,
+            b_start: f64,
+            b_final: f64,
+            num_stationary_max_start: usize,
+            num_stationary_max_end: usize,
+            a_linearization_floor: f64,
+            options: ClarabelOptionsBridge,
+        ) -> Result<Box<Topp3SolverResult>>;
+        fn topp3_socp_optimized_solve(
+            self: &mut RobotHandle,
+            idx_s_start: usize,
+            a_linearization: &[f64],
+            b_linearization: &[f64],
+            a_start: f64,
+            a_final: f64,
+            b_start: f64,
+            b_final: f64,
+            num_stationary_max_start: usize,
+            num_stationary_max_end: usize,
+            a_linearization_floor: f64,
+            options: ClarabelOptionsBridge,
+        ) -> Result<Box<Profile3rdResult>>;
+        fn topp3_socp_optimized_solve_expert(
+            self: &mut RobotHandle,
+            idx_s_start: usize,
+            a_linearization: &[f64],
+            b_linearization: &[f64],
+            a_start: f64,
+            a_final: f64,
+            b_start: f64,
+            b_final: f64,
+            num_stationary_max_start: usize,
+            num_stationary_max_end: usize,
+            a_linearization_floor: f64,
+            options: ClarabelOptionsBridge,
+        ) -> Result<Box<Topp3SolverResult>>;
         fn copp3_problem_prepare(
             self: &mut RobotHandle,
             idx_s_start: usize,
@@ -2049,6 +2105,72 @@ fn clarabel_settings_from_bridge(
     })
 }
 
+fn legacy_clarabel_options_from_bridge(
+    options: ffi::ClarabelOptionsBridge,
+) -> Result<crate::copp::legacy_clarabel_backend::ClarabelOptions, String> {
+    let ffi::ClarabelOptionsBridge {
+        verbosity,
+        allow_almost_solved,
+        allow_max_iterations,
+        allow_max_time,
+        allow_callback_terminated,
+        allow_insufficient_progress,
+        clarabel_settings,
+    } = options;
+    let settings = clarabel_original::solver::DefaultSettings::<f64> {
+        max_iter: clarabel_settings.max_iter,
+        time_limit: clarabel_settings.time_limit,
+        verbose: clarabel_settings.verbose,
+        max_step_fraction: clarabel_settings.max_step_fraction,
+        tol_gap_abs: clarabel_settings.tol_gap_abs,
+        tol_gap_rel: clarabel_settings.tol_gap_rel,
+        tol_feas: clarabel_settings.tol_feas,
+        tol_infeas_abs: clarabel_settings.tol_infeas_abs,
+        tol_infeas_rel: clarabel_settings.tol_infeas_rel,
+        tol_ktratio: clarabel_settings.tol_ktratio,
+        reduced_tol_gap_abs: clarabel_settings.reduced_tol_gap_abs,
+        reduced_tol_gap_rel: clarabel_settings.reduced_tol_gap_rel,
+        reduced_tol_feas: clarabel_settings.reduced_tol_feas,
+        reduced_tol_infeas_abs: clarabel_settings.reduced_tol_infeas_abs,
+        reduced_tol_infeas_rel: clarabel_settings.reduced_tol_infeas_rel,
+        reduced_tol_ktratio: clarabel_settings.reduced_tol_ktratio,
+        equilibrate_enable: clarabel_settings.equilibrate_enable,
+        equilibrate_max_iter: clarabel_settings.equilibrate_max_iter,
+        equilibrate_min_scaling: clarabel_settings.equilibrate_min_scaling,
+        equilibrate_max_scaling: clarabel_settings.equilibrate_max_scaling,
+        linesearch_backtrack_step: clarabel_settings.linesearch_backtrack_step,
+        min_switch_step_length: clarabel_settings.min_switch_step_length,
+        min_terminate_step_length: clarabel_settings.min_terminate_step_length,
+        max_threads: clarabel_settings.max_threads,
+        direct_kkt_solver: clarabel_settings.direct_kkt_solver,
+        direct_solve_method: direct_solve_method_from_bridge(
+            clarabel_settings.direct_solve_method,
+        )?,
+        static_regularization_enable: clarabel_settings.static_regularization_enable,
+        static_regularization_constant: clarabel_settings.static_regularization_constant,
+        static_regularization_proportional: clarabel_settings.static_regularization_proportional,
+        dynamic_regularization_enable: clarabel_settings.dynamic_regularization_enable,
+        dynamic_regularization_eps: clarabel_settings.dynamic_regularization_eps,
+        dynamic_regularization_delta: clarabel_settings.dynamic_regularization_delta,
+        iterative_refinement_enable: clarabel_settings.iterative_refinement_enable,
+        iterative_refinement_reltol: clarabel_settings.iterative_refinement_reltol,
+        iterative_refinement_abstol: clarabel_settings.iterative_refinement_abstol,
+        iterative_refinement_max_iter: clarabel_settings.iterative_refinement_max_iter,
+        iterative_refinement_stop_ratio: clarabel_settings.iterative_refinement_stop_ratio,
+        presolve_enable: clarabel_settings.presolve_enable,
+        input_sparse_dropzeros: clarabel_settings.input_sparse_dropzeros,
+    };
+    crate::copp::legacy_clarabel_backend::ClarabelOptionsBuilder::with_clarabel_setting(settings)
+        .verbosity(verbosity_from_bridge(verbosity)?)
+        .allow_almost_solved(allow_almost_solved)
+        .allow_max_iterations(allow_max_iterations)
+        .allow_max_time(allow_max_time)
+        .allow_callback_terminated(allow_callback_terminated)
+        .allow_insufficient_progress(allow_insufficient_progress)
+        .build()
+        .map_err(|error| error.to_string())
+}
+
 fn clarabel_options_to_bridge(
     options: &crate::copp::ClarabelOptions,
 ) -> ffi::ClarabelOptionsBridge {
@@ -2261,6 +2383,77 @@ fn topp3_result_from_solution(
         linsolver: linear_solver_info_to_bridge(linsolver),
         objective_value,
         objective_terms,
+    }
+}
+
+fn original_solver_status_to_bridge(status: clarabel_original::solver::SolverStatus) -> u8 {
+    match status {
+        clarabel_original::solver::SolverStatus::Unsolved => 0,
+        clarabel_original::solver::SolverStatus::Solved => 1,
+        clarabel_original::solver::SolverStatus::PrimalInfeasible => 2,
+        clarabel_original::solver::SolverStatus::DualInfeasible => 3,
+        clarabel_original::solver::SolverStatus::AlmostSolved => 4,
+        clarabel_original::solver::SolverStatus::AlmostPrimalInfeasible => 5,
+        clarabel_original::solver::SolverStatus::AlmostDualInfeasible => 6,
+        clarabel_original::solver::SolverStatus::MaxIterations => 7,
+        clarabel_original::solver::SolverStatus::MaxTime => 8,
+        clarabel_original::solver::SolverStatus::NumericalError => 9,
+        clarabel_original::solver::SolverStatus::InsufficientProgress => 10,
+        clarabel_original::solver::SolverStatus::CallbackTerminated => 11,
+    }
+}
+
+fn original_linear_solver_info_to_bridge(
+    info: clarabel_original::solver::LinearSolverInfo,
+) -> ffi::LinearSolverInfoBridge {
+    let method = match info.name.as_str() {
+        "qdldl" => 1,
+        "faer" => 2,
+        "mkl" => 3,
+        "panua" => 4,
+        _ => 0,
+    };
+    ffi::LinearSolverInfoBridge {
+        method,
+        threads: info.threads,
+        direct: info.direct,
+        nnz_a: info.nnzA,
+        nnz_l: info.nnzL,
+    }
+}
+
+fn topp3_result_from_original_solution(
+    profile: Option<crate::copp::copp3::Topp3Profile>,
+    solution: clarabel_original::solver::DefaultSolution<f64>,
+    linsolver: clarabel_original::solver::LinearSolverInfo,
+) -> Topp3SolverResult {
+    let clarabel_original::solver::DefaultSolution {
+        x,
+        z,
+        s,
+        status,
+        obj_val,
+        obj_val_dual,
+        solve_time,
+        iterations,
+        r_prim,
+        r_dual,
+    } = solution;
+    Topp3SolverResult {
+        profile: profile.map(Profile3rdResult::from),
+        x,
+        z,
+        s,
+        solver_status: original_solver_status_to_bridge(status),
+        obj_val,
+        obj_val_dual,
+        solve_time,
+        iterations,
+        r_prim,
+        r_dual,
+        linsolver: original_linear_solver_info_to_bridge(linsolver),
+        objective_value: None,
+        objective_terms: Vec::new(),
     }
 }
 
@@ -2962,7 +3155,7 @@ impl RobotHandle {
         a_linearization_floor: f64,
         options: ffi::ClarabelOptionsBridge,
     ) -> Result<Box<Profile3rdResult>, String> {
-        let options = clarabel_options_from_bridge(options)?;
+        let options = legacy_clarabel_options_from_bridge(options)?;
         self.with_topp3_problem(
             idx_s_start,
             a_linearization,
@@ -2995,7 +3188,7 @@ impl RobotHandle {
         a_linearization_floor: f64,
         options: ffi::ClarabelOptionsBridge,
     ) -> Result<Box<Topp3SolverResult>, String> {
-        let options = clarabel_options_from_bridge(options)?;
+        let options = legacy_clarabel_options_from_bridge(options)?;
         self.with_topp3_problem(
             idx_s_start,
             a_linearization,
@@ -3010,11 +3203,10 @@ impl RobotHandle {
             |problem| crate::solver::topp3_lp::topp3_lp_expert_with_info(problem, &options),
         )
         .map(|expert| {
-            Box::new(topp3_result_from_solution(
+            Box::new(topp3_result_from_original_solution(
                 expert.result,
                 expert.solution,
                 expert.linsolver,
-                None,
             ))
         })
     }
@@ -3035,7 +3227,7 @@ impl RobotHandle {
         a_linearization_floor: f64,
         options: ffi::ClarabelOptionsBridge,
     ) -> Result<Box<Profile3rdResult>, String> {
-        let options = clarabel_options_from_bridge(options)?;
+        let options = legacy_clarabel_options_from_bridge(options)?;
         self.with_topp3_problem(
             idx_s_start,
             a_linearization,
@@ -3068,7 +3260,7 @@ impl RobotHandle {
         a_linearization_floor: f64,
         options: ffi::ClarabelOptionsBridge,
     ) -> Result<Box<Topp3SolverResult>, String> {
-        let options = clarabel_options_from_bridge(options)?;
+        let options = legacy_clarabel_options_from_bridge(options)?;
         self.with_topp3_problem(
             idx_s_start,
             a_linearization,
@@ -3081,6 +3273,155 @@ impl RobotHandle {
             num_stationary_max_end,
             a_linearization_floor,
             |problem| crate::solver::topp3_socp::topp3_socp_expert_with_info(problem, &options),
+        )
+        .map(|expert| {
+            Box::new(topp3_result_from_original_solution(
+                expert.result,
+                expert.solution,
+                expert.linsolver,
+            ))
+        })
+    }
+
+    /// Solve TOPP3-LP with the optimized, vendored Clarabel backend.
+    #[allow(clippy::too_many_arguments)]
+    fn topp3_lp_optimized_solve(
+        &mut self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        options: ffi::ClarabelOptionsBridge,
+    ) -> Result<Box<Profile3rdResult>, String> {
+        let options = clarabel_options_from_bridge(options)?;
+        self.with_topp3_problem(
+            idx_s_start,
+            a_linearization,
+            b_linearization,
+            a_start,
+            a_final,
+            b_start,
+            b_final,
+            num_stationary_max_start,
+            num_stationary_max_end,
+            a_linearization_floor,
+            |problem| crate::solver::topp3_lp_optimized::topp3_lp(problem, &options),
+        )
+        .map(|profile| Box::new(Profile3rdResult::from(profile)))
+    }
+
+    /// Solve TOPP3-LP with optimized Clarabel and return solver diagnostics.
+    #[allow(clippy::too_many_arguments)]
+    fn topp3_lp_optimized_solve_expert(
+        &mut self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        options: ffi::ClarabelOptionsBridge,
+    ) -> Result<Box<Topp3SolverResult>, String> {
+        let options = clarabel_options_from_bridge(options)?;
+        self.with_topp3_problem(
+            idx_s_start,
+            a_linearization,
+            b_linearization,
+            a_start,
+            a_final,
+            b_start,
+            b_final,
+            num_stationary_max_start,
+            num_stationary_max_end,
+            a_linearization_floor,
+            |problem| {
+                crate::solver::topp3_lp_optimized::topp3_lp_expert_with_info(problem, &options)
+            },
+        )
+        .map(|expert| {
+            Box::new(topp3_result_from_solution(
+                expert.result,
+                expert.solution,
+                expert.linsolver,
+                None,
+            ))
+        })
+    }
+
+    /// Solve TOPP3-SOCP with the optimized, vendored Clarabel backend.
+    #[allow(clippy::too_many_arguments)]
+    fn topp3_socp_optimized_solve(
+        &mut self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        options: ffi::ClarabelOptionsBridge,
+    ) -> Result<Box<Profile3rdResult>, String> {
+        let options = clarabel_options_from_bridge(options)?;
+        self.with_topp3_problem(
+            idx_s_start,
+            a_linearization,
+            b_linearization,
+            a_start,
+            a_final,
+            b_start,
+            b_final,
+            num_stationary_max_start,
+            num_stationary_max_end,
+            a_linearization_floor,
+            |problem| crate::solver::topp3_socp_optimized::topp3_socp(problem, &options),
+        )
+        .map(|profile| Box::new(Profile3rdResult::from(profile)))
+    }
+
+    /// Solve TOPP3-SOCP with optimized Clarabel and return solver diagnostics.
+    #[allow(clippy::too_many_arguments)]
+    fn topp3_socp_optimized_solve_expert(
+        &mut self,
+        idx_s_start: usize,
+        a_linearization: &[f64],
+        b_linearization: &[f64],
+        a_start: f64,
+        a_final: f64,
+        b_start: f64,
+        b_final: f64,
+        num_stationary_max_start: usize,
+        num_stationary_max_end: usize,
+        a_linearization_floor: f64,
+        options: ffi::ClarabelOptionsBridge,
+    ) -> Result<Box<Topp3SolverResult>, String> {
+        let options = clarabel_options_from_bridge(options)?;
+        self.with_topp3_problem(
+            idx_s_start,
+            a_linearization,
+            b_linearization,
+            a_start,
+            a_final,
+            b_start,
+            b_final,
+            num_stationary_max_start,
+            num_stationary_max_end,
+            a_linearization_floor,
+            |problem| {
+                crate::solver::topp3_socp_optimized::topp3_socp_expert_with_info(problem, &options)
+            },
         )
         .map(|expert| {
             Box::new(topp3_result_from_solution(

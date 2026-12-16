@@ -28,6 +28,7 @@
 //! into this root module for ergonomic import paths.
 
 pub(crate) mod clarabel_backend;
+pub(crate) mod legacy_clarabel_backend;
 pub mod constraints;
 pub(crate) mod copp2;
 pub(crate) mod copp3;
