@@ -91,6 +91,13 @@
  */
 
 /**
+ * \namespace copp::solver::topp3_ultrafast
+ * \brief Third-order time-optimal rest-to-rest backend with its own banded
+ * interior-point method (no conic solver): a path-and-limits planner, an
+ * independent limit check, and a low-level solve on a `ConstraintsRef`.
+ */
+
+/**
  * \namespace copp::solver::copp3_socp
  * \brief Third-order convex-objective Clarabel SOCP backend with COPP objective
  * support and expert objective/solver diagnostics.

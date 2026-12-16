@@ -4,6 +4,20 @@
 //! - Keep one stable, user-facing option model across multiple solvers;
 //! - Allow advanced users to pass raw [`DefaultSettings<f64>`](clarabel::solver::DefaultSettings) when needed;
 //! - Prevent duplicated console output by coordinating crate-level [`Verbosity`](crate::diag::Verbosity) and Clarabel's internal `settings.verbose`.
+//!
+//! # Performance notes
+//! The bundled Clarabel sources (`vendor/clarabel`) are tuned for the long, chain-structured problems produced by this crate.
+//! None of the following affects the computed profile; results are bit-identical in all cases.
+//! - **Threads.** The solver stays on the calling thread by default. Setting `clarabel_settings.max_threads` to 2 or more lets the two
+//!   independent KKT solves of each interior-point iteration of a large problem run on two threads of the global `rayon` pool (about 10 % faster
+//!   at 1001 stations). The result is bit-identical and independent of scheduling, provided the calling thread uses the default floating-point
+//!   environment (rounding mode, flush-to-zero); a host that changes it should keep the default single-thread setting.
+//! - **Repeated solves.** Each thread remembers the fill-reducing ordering of the KKT sparsity pattern it ordered last, so solving a problem of
+//!   identical structure again on the same thread skips the ordering step.
+//! - **Build profile.** `lto = "fat"`, `codegen-units = 1`, `panic = "abort"` and `-C target-cpu=native` were measured on the TOPP3-SOCP benchmark
+//!   (`examples/bench_topp3.rs`): all of them leave the result bit-identical (rustc never contracts `a * b + c` into a fused multiply-add on its own),
+//!   and none of them changed the run time by more than the measurement noise of about 2 %. They are profile settings of the final binary, so a
+//!   downstream application has to set them in its own `Cargo.toml` / `RUSTFLAGS`; this library does not require them.
 
 use crate::copp::copp3::{Topp3Profile, formulation::set_ab_stationary_topp3};
 use crate::diag::{CoppError, Verbosity};
@@ -214,6 +228,52 @@ impl ClarabelOptionsBuilder {
     #[inline]
     pub fn clarabel_setting(mut self, clarabel_settings: DefaultSettings<f64>) -> Self {
         self.clarabel_settings = clarabel_settings;
+        self
+    }
+
+    /// Opt-in speed preset: trade the last digits of solver accuracy for a
+    /// roughly 2.3x to 2.5x shorter Clarabel solve.
+    ///
+    /// **This changes the numerical result.** It is never applied implicitly;
+    /// [`new`](ClarabelOptionsBuilder::new) keeps the exact default settings.
+    ///
+    /// The preset modifies the Clarabel settings currently held by the builder:
+    /// - `iterative_refinement_enable = false` (the refinement of every KKT
+    ///   solve is the dominant cost of the default configuration);
+    /// - `max_step_fraction = 0.95`;
+    /// - `tol_gap_abs = tol_gap_rel = tol_feas = 1e-6` (Clarabel default: `1e-8`).
+    ///
+    /// Measured on the 3-axis, 1001-station TOPP3-SOCP reference problem: the
+    /// solve drops from about 290 ms to about 120 ms, Clarabel terminates with
+    /// `Solved` after 28 instead of `AlmostSolved` after 36 iterations, and the
+    /// traversal time differs from the default result by less than `1e-7`
+    /// relative. Constraints are satisfied to the relaxed feasibility
+    /// tolerance `1e-6` instead of `1e-8`.
+    ///
+    /// Call it before any further manual change of the Clarabel settings;
+    /// [`clarabel_setting`](ClarabelOptionsBuilder::clarabel_setting) replaces
+    /// the settings and therefore discards the preset.
+    ///
+    /// ```rust
+    /// use copp::solver::copp2_socp::ClarabelOptionsBuilder;
+    ///
+    /// let options = ClarabelOptionsBuilder::new()
+    ///     .fast_preset()
+    ///     .build()
+    ///     .expect("valid options");
+    /// assert!(!options.clarabel_settings().iterative_refinement_enable);
+    ///
+    /// // The default stays untouched.
+    /// let default = ClarabelOptionsBuilder::new().build().expect("valid options");
+    /// assert!(default.clarabel_settings().iterative_refinement_enable);
+    /// ```
+    #[inline]
+    pub fn fast_preset(mut self) -> Self {
+        self.clarabel_settings.iterative_refinement_enable = false;
+        self.clarabel_settings.max_step_fraction = 0.95;
+        self.clarabel_settings.tol_gap_abs = 1e-6;
+        self.clarabel_settings.tol_gap_rel = 1e-6;
+        self.clarabel_settings.tol_feas = 1e-6;
         self
     }
 

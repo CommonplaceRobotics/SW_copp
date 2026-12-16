@@ -924,10 +924,91 @@ type EvalInput<'a> = (
     &'a mut Option<Vec<f64>>, // dddq
 );
 
+/// Samples evaluated between two looks at the clock in [`SerialProbe`].
+const SERIAL_BLOCK: usize = 64;
+/// Serial evaluation time after which the remaining samples go to Rayon.
+const SERIAL_BUDGET: std::time::Duration = std::time::Duration::from_micros(200);
+/// Fewest remaining samples worth waking the thread pool for.
+const PARALLEL_MIN_REMAINING: usize = 256;
+
+/// Decides how many leading samples are evaluated on the calling thread.
+///
+/// Waking the Rayon pool costs far more than evaluating a short batch of cheap
+/// samples, but the cost of one sample is unknown for user closures. Samples
+/// are therefore evaluated serially in blocks until [`SERIAL_BUDGET`] has been
+/// spent; only what is left after that is handed to the pool. The per-sample
+/// arithmetic is identical on both routes.
+struct SerialProbe {
+    start: std::time::Instant,
+}
+
+impl SerialProbe {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+        }
+    }
+
+    /// Whether the samples from `done` on should be evaluated in parallel.
+    #[inline(always)]
+    fn go_parallel(&self, done: usize, n: usize) -> bool {
+        done > 0 && n - done >= PARALLEL_MIN_REMAINING && self.start.elapsed() > SERIAL_BUDGET
+    }
+}
+
+/// Destination of one evaluated sample in the column-major output buffers.
+struct JetColumn<'a> {
+    jets: &'a [Jet3],
+    /// Offset of the column in every buffer.
+    at: usize,
+    q: &'a mut [f64],
+    dq: Option<&'a mut [f64]>,
+    ddq: Option<&'a mut [f64]>,
+    dddq: Option<&'a mut [f64]>,
+}
+
+impl JetColumn<'_> {
+    /// Split `rows` jets into the value and derivative buffers that are present.
+    ///
+    /// # Safety
+    /// `jets` must hold `rows` elements and every buffer `rows` elements at `at`.
+    #[inline(always)]
+    unsafe fn write(self, rows: usize) {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let jets = self.jets.as_ptr();
+            let q = self.q.as_mut_ptr().add(self.at);
+            for row in 0..rows {
+                *q.add(row) = (*jets.add(row)).v;
+            }
+            if let Some(b) = self.dq {
+                let b = b.as_mut_ptr().add(self.at);
+                for row in 0..rows {
+                    *b.add(row) = (*jets.add(row)).d1;
+                }
+            }
+            if let Some(b) = self.ddq {
+                let b = b.as_mut_ptr().add(self.at);
+                for row in 0..rows {
+                    *b.add(row) = (*jets.add(row)).d2;
+                }
+            }
+            if let Some(b) = self.dddq {
+                let b = b.as_mut_ptr().add(self.at);
+                for row in 0..rows {
+                    *b.add(row) = (*jets.add(row)).d3;
+                }
+            }
+        }
+    }
+}
+
 /// Evaluate a parametric path into pre-allocated column-major buffers.
 ///
-/// Per-column parallelism via Rayon: validate + AD-evaluate + write in one pass.
-/// No intermediate `Vec<Vec<Jet3>>` allocation; results go directly into output buffers.
+/// Validate + AD-evaluate + write in one pass, directly into the output buffers.
+/// Short or cheap batches stay on the calling thread; see [`SerialProbe`].
+#[allow(clippy::needless_range_loop)]
 fn eval_parametric(
     eval_fn: &ParametricFn,
     path: &Path,
@@ -936,20 +1017,82 @@ fn eval_parametric(
 ) -> Result<(), PathError> {
     let (s_values, q, dq, ddq, dddq) = input_eval;
     let n = s_values.len();
+    let (mut dq, mut ddq, mut dddq) = (dq.as_deref_mut(), ddq.as_deref_mut(), dddq.as_deref_mut());
+
+    // The serial loop writes whole columns without per-column bounds checks;
+    // every buffer present must therefore hold `n` columns.
+    let total = n * dim;
+    assert!(
+        q.len() == total
+            && dq.as_deref().is_none_or(|b| b.len() == total)
+            && ddq.as_deref().is_none_or(|b| b.len() == total)
+            && dddq.as_deref().is_none_or(|b| b.len() == total)
+    );
+    let eval_fn_ref: &(dyn Fn(Jet3) -> Vec<Jet3> + Send + Sync) = &**eval_fn;
+
+    let probe = SerialProbe::new();
+    let mut done = 0;
+    while done < n && !probe.go_parallel(done, n) {
+        let end = (done + SERIAL_BLOCK).min(n);
+        for (j, &s_raw) in s_values[done..end].iter().enumerate() {
+            let j = done + j;
+            let s_curr = path.validate_s(s_raw, j)?;
+            let vals = eval_fn_ref(Jet3::seed(s_curr));
+            if vals.len() != dim {
+                return Err(PathError::DimensionMismatch);
+            }
+            let column = JetColumn {
+                jets: &vals,
+                at: j * dim,
+                q: &mut *q,
+                dq: dq.as_deref_mut(),
+                ddq: ddq.as_deref_mut(),
+                dddq: dddq.as_deref_mut(),
+            };
+            // SAFETY: `vals` holds `dim` jets, and `j < n` puts the column
+            // `j * dim..(j + 1) * dim` inside every buffer of `n * dim`
+            // elements (asserted above).
+            unsafe {
+                // Passing the row count as a literal for the common small
+                // dimensions lets the row loops unroll.
+                match dim {
+                    1 => column.write(1),
+                    2 => column.write(2),
+                    3 => column.write(3),
+                    4 => column.write(4),
+                    5 => column.write(5),
+                    6 => column.write(6),
+                    7 => column.write(7),
+                    _ => column.write(dim),
+                }
+            }
+        }
+        done = end;
+    }
+    if done == n {
+        return Ok(());
+    }
+    let offset = done;
+    let n = n - offset;
+    let s_values = &s_values[offset..];
+    let q = &mut q[offset * dim..];
+    let dq = dq.map(|v| &mut v[offset * dim..]);
+    let ddq = ddq.map(|v| &mut v[offset * dim..]);
+    let dddq = dddq.map(|v| &mut v[offset * dim..]);
 
     // Chunk each output buffer by `dim` so column j maps to slice [j*dim .. (j+1)*dim].
     // When a derivative level is not requested (`None`), we still need an
     // `IndexedParallelIterator` of the same length for `zip`; a Vec<None> is the
     // simplest way to satisfy Rayon's type constraints here.
-    let dq_chunks: Vec<Option<&mut [f64]>> = dq.as_deref_mut().map_or_else(
+    let dq_chunks: Vec<Option<&mut [f64]>> = dq.map_or_else(
         || (0..n).map(|_| None).collect(),
         |v| v.chunks_mut(dim).map(Some).collect(),
     );
-    let ddq_chunks: Vec<Option<&mut [f64]>> = ddq.as_deref_mut().map_or_else(
+    let ddq_chunks: Vec<Option<&mut [f64]>> = ddq.map_or_else(
         || (0..n).map(|_| None).collect(),
         |v| v.chunks_mut(dim).map(Some).collect(),
     );
-    let dddq_chunks: Vec<Option<&mut [f64]>> = dddq.as_deref_mut().map_or_else(
+    let dddq_chunks: Vec<Option<&mut [f64]>> = dddq.map_or_else(
         || (0..n).map(|_| None).collect(),
         |v| v.chunks_mut(dim).map(Some).collect(),
     );
@@ -963,7 +1106,7 @@ fn eval_parametric(
         .zip(dddq_chunks.into_par_iter())
         .map(
             |(((((j, &s_raw), q_col), mut dq_col), mut ddq_col), mut dddq_col)| {
-                let s_curr = path.validate_s(s_raw, j)?;
+                let s_curr = path.validate_s(s_raw, j + offset)?;
                 let vals = eval_fn(Jet3::seed(s_curr));
                 if vals.len() != dim {
                     return Err(PathError::DimensionMismatch);
@@ -993,6 +1136,9 @@ fn eval_parametric(
 ///   - [`Order::Zero`](Order::Zero) => `eval_at::<0>` (q only)
 ///   - [`Order::Two`](Order::Two) => `eval_at::<2>` (q, dq, ddq)
 ///   - [`Order::Three`](Order::Three) => `eval_at::<3>` (q, dq, ddq, dddq)
+///
+/// Short batches stay on the calling thread; see [`SerialProbe`].
+#[allow(clippy::needless_range_loop)]
 fn eval_spline(
     spline: &SplinePath,
     path: &Path,
@@ -1000,35 +1146,80 @@ fn eval_spline(
     input_eval: EvalInput,
 ) -> Result<(), PathError> {
     let (s_values, q, dq, ddq, dddq) = input_eval;
+    let n = s_values.len();
+    let probe = SerialProbe::new();
+    let mut done = 0;
     match (dq.as_deref_mut(), ddq.as_deref_mut(), dddq.as_deref_mut()) {
         // ── Order::Zero: q only ───────────────────────────────────────────
-        (None, None, None) => s_values
-            .par_iter()
-            .enumerate()
-            .zip(q.par_chunks_mut(dim))
-            .map(|((j, &s_raw), q_col)| -> Result<(), PathError> {
-                let s_curr = path.validate_s(s_raw, j)?;
-                // eval_at::<0> only writes q_col; the derivative slices are never
-                // accessed, so zero-length arrays satisfy the borrow checker.
-                let (mut no_dq, mut no_ddq, mut no_dddq): ([f64; 0], [f64; 0], [f64; 0]) =
-                    ([], [], []);
-                spline.eval_at::<0>(s_curr, dim, q_col, &mut no_dq, &mut no_ddq, &mut no_dddq);
-                Ok(())
-            })
-            .collect(),
-        // ── Order::Two: q, dq, ddq ────────────────────────────────────────
-        (Some(dq_buf), Some(ddq_buf), None) => {
-            let dq_chunks: Vec<&mut [f64]> = dq_buf.chunks_mut(dim).collect();
-            let ddq_chunks: Vec<&mut [f64]> = ddq_buf.chunks_mut(dim).collect();
-            s_values
+        (None, None, None) => {
+            while done < n && !probe.go_parallel(done, n) {
+                let end = (done + SERIAL_BLOCK).min(n);
+                for j in done..end {
+                    let s_curr = path.validate_s(s_values[j], j)?;
+                    let (mut no_dq, mut no_ddq, mut no_dddq): ([f64; 0], [f64; 0], [f64; 0]) =
+                        ([], [], []);
+                    spline.eval_at::<0>(
+                        s_curr,
+                        dim,
+                        &mut q[j * dim..(j + 1) * dim],
+                        &mut no_dq,
+                        &mut no_ddq,
+                        &mut no_dddq,
+                    );
+                }
+                done = end;
+            }
+            if done == n {
+                return Ok(());
+            }
+            s_values[done..]
                 .par_iter()
                 .enumerate()
-                .zip(q.par_chunks_mut(dim))
+                .zip(q[done * dim..].par_chunks_mut(dim))
+                .map(|((j, &s_raw), q_col)| -> Result<(), PathError> {
+                    let s_curr = path.validate_s(s_raw, j + done)?;
+                    // eval_at::<0> only writes q_col; the derivative slices are never
+                    // accessed, so zero-length arrays satisfy the borrow checker.
+                    let (mut no_dq, mut no_ddq, mut no_dddq): ([f64; 0], [f64; 0], [f64; 0]) =
+                        ([], [], []);
+                    spline.eval_at::<0>(s_curr, dim, q_col, &mut no_dq, &mut no_ddq, &mut no_dddq);
+                    Ok(())
+                })
+                .collect()
+        }
+        // ── Order::Two: q, dq, ddq ────────────────────────────────────────
+        (Some(dq_buf), Some(ddq_buf), None) => {
+            while done < n && !probe.go_parallel(done, n) {
+                let end = (done + SERIAL_BLOCK).min(n);
+                for j in done..end {
+                    let s_curr = path.validate_s(s_values[j], j)?;
+                    let range = j * dim..(j + 1) * dim;
+                    let mut s4 = [];
+                    spline.eval_at::<2>(
+                        s_curr,
+                        dim,
+                        &mut q[range.clone()],
+                        &mut dq_buf[range.clone()],
+                        &mut ddq_buf[range],
+                        &mut s4,
+                    );
+                }
+                done = end;
+            }
+            if done == n {
+                return Ok(());
+            }
+            let dq_chunks: Vec<&mut [f64]> = dq_buf[done * dim..].chunks_mut(dim).collect();
+            let ddq_chunks: Vec<&mut [f64]> = ddq_buf[done * dim..].chunks_mut(dim).collect();
+            s_values[done..]
+                .par_iter()
+                .enumerate()
+                .zip(q[done * dim..].par_chunks_mut(dim))
                 .zip(dq_chunks.into_par_iter())
                 .zip(ddq_chunks.into_par_iter())
                 .map(
                     |((((j, &s_raw), q_col), dq_col), ddq_col)| -> Result<(), PathError> {
-                        let s_curr = path.validate_s(s_raw, j)?;
+                        let s_curr = path.validate_s(s_raw, j + done)?;
                         let mut s4 = [];
                         spline.eval_at::<2>(s_curr, dim, q_col, dq_col, ddq_col, &mut s4);
                         Ok(())
@@ -1038,19 +1229,38 @@ fn eval_spline(
         }
         // ── Order::Three: q, dq, ddq, dddq ───────────────────────────────
         (Some(dq_buf), Some(ddq_buf), Some(dddq_buf)) => {
-            let dq_chunks: Vec<&mut [f64]> = dq_buf.chunks_mut(dim).collect();
-            let ddq_chunks: Vec<&mut [f64]> = ddq_buf.chunks_mut(dim).collect();
-            let dddq_chunks: Vec<&mut [f64]> = dddq_buf.chunks_mut(dim).collect();
-            s_values
+            while done < n && !probe.go_parallel(done, n) {
+                let end = (done + SERIAL_BLOCK).min(n);
+                for j in done..end {
+                    let s_curr = path.validate_s(s_values[j], j)?;
+                    let range = j * dim..(j + 1) * dim;
+                    spline.eval_at::<3>(
+                        s_curr,
+                        dim,
+                        &mut q[range.clone()],
+                        &mut dq_buf[range.clone()],
+                        &mut ddq_buf[range.clone()],
+                        &mut dddq_buf[range],
+                    );
+                }
+                done = end;
+            }
+            if done == n {
+                return Ok(());
+            }
+            let dq_chunks: Vec<&mut [f64]> = dq_buf[done * dim..].chunks_mut(dim).collect();
+            let ddq_chunks: Vec<&mut [f64]> = ddq_buf[done * dim..].chunks_mut(dim).collect();
+            let dddq_chunks: Vec<&mut [f64]> = dddq_buf[done * dim..].chunks_mut(dim).collect();
+            s_values[done..]
                 .par_iter()
                 .enumerate()
-                .zip(q.par_chunks_mut(dim))
+                .zip(q[done * dim..].par_chunks_mut(dim))
                 .zip(dq_chunks.into_par_iter())
                 .zip(ddq_chunks.into_par_iter())
                 .zip(dddq_chunks.into_par_iter())
                 .map(
                     |(((((j, &s_raw), q_col), dq_col), ddq_col), dddq_col)| -> Result<(), PathError> {
-                        let s_curr = path.validate_s(s_raw, j)?;
+                        let s_curr = path.validate_s(s_raw, j + done)?;
                         spline.eval_at::<3>(s_curr, dim, q_col, dq_col, ddq_col, dddq_col);
                         Ok(())
                     },

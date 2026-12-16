@@ -45,7 +45,7 @@ python = ["dep:numpy", "dep:pyo3"]
 
 [dependencies]
 nalgebra = "0.35.0"
-clarabel = "0.11.1"
+clarabel = { version = "0.11.1", path = "vendor/clarabel" }
 thiserror = "2.0.20"
 itertools = "0.15.0"
 chrono = "0.4.45"

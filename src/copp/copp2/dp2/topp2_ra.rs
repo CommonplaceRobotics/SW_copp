@@ -17,15 +17,15 @@
 //! 3. Select maximal feasible `a[k]` at each stage to recover the time-optimal profile.
 
 use super::reach_set2::{ReachSet2Options, reach_set2_backward};
+use crate::copp::constraints::Topp2Rows;
 use crate::copp::copp2::formulation::Topp2Problem;
 use crate::copp::{ApproxOrdering, approx_order};
 use crate::diag::{
     CoppError, DebugVerboser, SilentVerboser, SummaryVerboser, TraceVerboser, Verboser, Verbosity,
     format_duration_human,
 };
-use crate::math::numerical::{LpToleranceOptions, lp_1d};
+use crate::math::numerical::Lp1dStream;
 use core::f64;
-use itertools::izip;
 
 /// Solve TOPP2 with RA and return the profile $a(s)=\dot{s}^2$.
 ///
@@ -257,6 +257,25 @@ fn recover_forward_intersection(
     Some(certified_lower)
 }
 
+/// Raw one-step range `(a_max, a_min)` of `a[idx_s_prev + 1]` reachable from
+/// `a[idx_s_prev] = a_prev`, or `(NaN, NaN)` when a row is infeasible outright.
+///
+/// Kept out of line: the station loop around it is large, and on its own this
+/// step holds the row cursor and the running interval in registers.
+#[inline(never)]
+fn forward_step_range(
+    rows: &mut Topp2Rows<'_>,
+    idx_s_prev: usize,
+    a_prev: f64,
+    lp_feas_tol: f64,
+) -> (f64, f64) {
+    let mut lp = Lp1dStream::new();
+    rows.visit_acc_topp2::<true>(idx_s_prev, |a, b, c| {
+        lp.push(a, c - b * a_prev, lp_feas_tol);
+    });
+    lp.finish_raw()
+}
+
 /// Core implementation of Reachability Analysis for TOPP2 with layered verbosity logging.
 fn topp2_ra_core(
     problem: &Topp2Problem,
@@ -302,9 +321,11 @@ fn topp2_ra_core(
     *a.first_mut().unwrap() = a_prev;
 
     let mut a_b = Vec::<(f64, f64, f64)>::with_capacity(2 * problem.constraints.acc_rows());
-    for (k, (a_curr, &a_max_curr_, &a_min_curr_)) in
-        izip!(a.iter_mut(), a_max, a_min).enumerate().skip(1)
-    {
+    let mut rows = problem.constraints.topp2_rows();
+    // Plain slices and an index: the station loop carries nothing but `k`.
+    let (a_all, a_max, a_min) = (&mut a[..=n], &a_max[..=n], &a_min[..=n]);
+    for k in 1..=n {
+        let (a_max_curr_, a_min_curr_) = (a_max[k], a_min[k]);
         let idx_s = idx_s_start + k;
         if verboser.is_enabled(Verbosity::Trace) {
             crate::verbosity_log!(
@@ -313,22 +334,13 @@ fn topp2_ra_core(
             );
         }
 
-        a_b.clear();
-        problem
-            .constraints
-            .fill_acc_topp2::<true>(&mut a_b, idx_s - 1);
-        // a_b.0 * a[k] + a_b.1 * a[k-1] <= a_b.2
+        // Rows `r.0 * a[k] + r.1 * a[k-1] <= r.2`, reduced on the fly to
+        // `r.0 * a[k] <= r.2 - r.1 * a[k-1]`.
         // Preserve the raw interval.  Any exact inversion is sent through the
         // cold 2D certificate below instead of being folded to an unchecked
         // midpoint by LP-1D's AUTONAN tolerance path.
-        let (mut a_max_curr, mut a_min_curr) = lp_1d::<false>(
-            a_b.iter().map(|&coeffs| {
-                // coeffs.0 * a_curr  + coeffs.1* a_prev <= coeffs.2
-                // coeffs.0 * a_curr <= coeffs.2 - coeffs.1 * a_prev
-                (coeffs.0, coeffs.2 - coeffs.1 * a_prev)
-            }),
-            &LpToleranceOptions::with_feas_tol(options.lp_feas_tol),
-        );
+        let (mut a_max_curr, mut a_min_curr) =
+            forward_step_range(&mut rows, idx_s - 1, a_prev, options.lp_feas_tol);
 
         if verboser.is_enabled(Verbosity::Trace) {
             crate::verbosity_log!(
@@ -355,13 +367,16 @@ fn topp2_ra_core(
 
         if forward_lp_failed || a_max_curr < a_min_curr {
             let recovered = if a_max_curr_.is_finite() && a_min_curr_.is_finite() {
+                // Only this cold path needs the rows themselves.
+                a_b.clear();
+                rows.fill_acc_topp2::<true>(&mut a_b, idx_s - 1);
                 recover_forward_intersection(
                     &a_b,
                     a_prev,
                     (a_min[k - 1], a_max[k - 1]),
                     (a_min_curr_, a_max_curr_),
-                    problem.constraints.amax_unchecked(idx_s - 1),
-                    problem.constraints.amax_unchecked(idx_s),
+                    rows.amax(idx_s - 1),
+                    rows.amax(idx_s),
                     options,
                 )
             } else {
@@ -469,7 +484,7 @@ fn topp2_ra_core(
         }
 
         a_prev = a_max_curr;
-        *a_curr = a_prev;
+        a_all[k] = a_prev;
 
         if verboser.is_enabled(Verbosity::Trace) {
             crate::verbosity_log!(
@@ -499,10 +514,12 @@ mod tests {
         Topp2ProblemBuilder, a_to_b_topp2, s_to_t_topp2, t_to_s_topp2,
     };
     use crate::copp::copp2::stable::reach_set2::ReachSet2OptionsBuilder;
+    use crate::math::numerical::{LpToleranceOptions, lp_1d};
     use crate::path::{
         Path, SplineConfig, add_symmetric_axial_limits_for_test, lissajous_path_for_test,
     };
     use crate::robot::robot_core::Robot;
+    use itertools::izip;
     use nalgebra::DMatrix;
     use std::time::{Duration, Instant};
 
@@ -707,7 +724,9 @@ mod tests {
                                 .unwrap();
                                 let reach = reach_set2_backward(&problem, &options).unwrap();
                                 let mut actual_rows = Vec::new();
-                                constraints.fill_acc_topp2::<true>(&mut actual_rows, 0);
+                                constraints
+                                    .topp2_rows()
+                                    .fill_acc_topp2::<true>(&mut actual_rows, 0);
                                 let lp_tol = LpToleranceOptions::with_feas_tol(epsilon);
                                 let reduced_rows =
                                     || actual_rows.iter().map(|&(c, d, rhs)| (c, rhs - d * a_prev));

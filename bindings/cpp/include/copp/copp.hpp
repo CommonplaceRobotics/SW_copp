@@ -20,3 +20,4 @@
 #include "copp/solver/topp3_fast.hpp"
 #include "copp/solver/topp3_lp.hpp"
 #include "copp/solver/topp3_socp.hpp"
+#include "copp/solver/topp3_ultrafast.hpp"

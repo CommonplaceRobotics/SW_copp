@@ -54,7 +54,9 @@ use crate::diag::{ConstraintError, CoppError};
 use crate::path::Path;
 use core::f64;
 use itertools::{Itertools, izip};
-use nalgebra::{Const, DMatrix, DMatrixView, Dyn, Matrix, RowDVector, ViewStorage};
+use nalgebra::{
+    Const, DMatrix, DMatrixView, Dim, Dyn, Matrix, RawStorage, RowDVector, ViewStorage,
+};
 use std::cmp::{max, min};
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -280,6 +282,167 @@ fn adaptive_anchor_3order(
     Some((a_lin.sqrt() * a_active_sqrt).min(amax))
 }
 
+/// Borrow a matrix view as one column-major slice when its storage is contiguous.
+///
+/// Broadcast views (column stride `0`) and views with row padding return `None`.
+#[inline(always)]
+pub(crate) fn contiguous_slice<'a>(m: &'a InputMatrix<'_>) -> Option<&'a [f64]> {
+    if m.data.is_contiguous() {
+        // SAFETY: a contiguous view covers exactly `nrows * ncols` consecutive elements.
+        Some(unsafe { m.data.as_slice_unchecked() })
+    } else {
+        None
+    }
+}
+
+/// Column access to an [`InputMatrix`] through a plain slice.
+///
+/// Covers the two layouts the inputs come in: densely stored columns, and one
+/// column broadcast over all stations (column stride 0).
+#[derive(Clone, Copy)]
+pub(crate) struct InputColumns<'a> {
+    data: &'a [f64],
+    nrows: usize,
+    stride: usize,
+}
+
+impl<'a> InputColumns<'a> {
+    /// Whether columns `0..ncols` exist and hold exactly `nrows` entries each.
+    #[inline(always)]
+    pub(crate) fn holds_columns(&self, nrows: usize, ncols: usize) -> bool {
+        self.nrows == nrows && ncols > 0 && (ncols - 1) * self.stride + nrows <= self.data.len()
+    }
+
+    /// The entries of column `col`, without a bounds check.
+    ///
+    /// # Safety
+    /// `col` must be below an `ncols` for which [`Self::holds_columns`] is true.
+    #[inline(always)]
+    pub(crate) unsafe fn col_unchecked(&self, col: usize) -> &'a [f64] {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            self.data
+                .get_unchecked(col * self.stride..col * self.stride + self.nrows)
+        }
+    }
+
+    /// Every distinct stored entry; a broadcast column is listed once.
+    #[inline(always)]
+    pub(crate) fn distinct_entries(&self) -> &'a [f64] {
+        self.data
+    }
+}
+
+/// Slice access to the columns of `m`, or `None` for an empty matrix or a
+/// column stride that is neither dense nor broadcast.
+#[inline]
+pub(crate) fn input_columns<'a>(m: &'a InputMatrix<'_>) -> Option<InputColumns<'a>> {
+    let (nrows, ncols) = m.shape();
+    if nrows == 0 || ncols == 0 {
+        return None;
+    }
+    let stride = m.data.strides().1.value();
+    let len = if stride == nrows {
+        nrows * ncols
+    } else if stride == 0 {
+        nrows
+    } else {
+        return None;
+    };
+    // SAFETY: the view has at least one column of `nrows` consecutive elements
+    // (row stride 1); with a dense column stride its `ncols` columns are
+    // consecutive as well.
+    let data = unsafe { std::slice::from_raw_parts(m.data.ptr(), len) };
+    Some(InputColumns {
+        data,
+        nrows,
+        stride,
+    })
+}
+
+/// One contiguous destination segment of [`Constraints::append_axial_acceleration`].
+struct AxialAccSegment<'a, 'b> {
+    /// Number of columns in the segment.
+    ncols: usize,
+    /// Column of the bound inputs the segment starts at.
+    col_from: usize,
+    /// Physical derivative column of bound column 0, before wrapping.
+    src_start: usize,
+    /// Column capacity the derivative columns wrap at.
+    src_capacity: usize,
+    /// Row count (column stride) of the derivative matrices.
+    src_rows: usize,
+    /// Offset of the first written entry in the destination matrices.
+    dst_from: usize,
+    /// Row count (column stride) of the destination matrices.
+    dst_rows: usize,
+    dq: &'a [f64],
+    ddq: &'a [f64],
+    /// Slice access to `(upper, lower)` when both bounds offer it.
+    columns: Option<(InputColumns<'a>, InputColumns<'a>)>,
+    /// The `(upper, lower)` bounds themselves.
+    bounds: (&'a InputMatrix<'b>, &'a InputMatrix<'b>),
+}
+
+impl AxialAccSegment<'_, '_> {
+    /// Write the segment: per column, `rows` upper-bound rows followed by their
+    /// `rows` mirrored lower-bound rows.
+    ///
+    /// # Safety
+    /// For every column `c < ncols`, the derivative buffers must hold `rows`
+    /// entries at its (wrapped) derivative column, the destinations `2 * rows`
+    /// entries at `dst_from + c * dst_rows`, and the bounds an entry at
+    /// `(row, col_from + c)` for every `row < rows`.
+    // The mirrored rows are written as `x * -1.0`, the operation the general
+    // append applies to them, rather than as a negation.
+    #[allow(clippy::neg_multiply)]
+    #[inline(always)]
+    unsafe fn write(&self, rows: usize, acc_a: &mut [f64], acc_b: &mut [f64], acc_max: &mut [f64]) {
+        for c in 0..self.ncols {
+            let col = self.col_from + c;
+            let physical = self.src_start + col;
+            let src = (if physical >= self.src_capacity {
+                physical - self.src_capacity
+            } else {
+                physical
+            }) * self.src_rows;
+            let dst = self.dst_from + c * self.dst_rows;
+            // SAFETY: guaranteed by the caller.
+            unsafe {
+                let ddq = self.ddq.as_ptr().add(src);
+                let dq = self.dq.as_ptr().add(src);
+                let a = acc_a.as_mut_ptr().add(dst);
+                let b = acc_b.as_mut_ptr().add(dst);
+                let m = acc_max.as_mut_ptr().add(dst);
+                for row in 0..rows {
+                    let ddq = *ddq.add(row);
+                    let dq = *dq.add(row);
+                    *a.add(row) = ddq;
+                    *a.add(rows + row) = ddq * -1.0;
+                    *b.add(row) = dq;
+                    *b.add(rows + row) = dq * -1.0;
+                }
+                match self.columns {
+                    Some((upper, lower)) => {
+                        let upper = upper.col_unchecked(col).as_ptr();
+                        let lower = lower.col_unchecked(col).as_ptr();
+                        for row in 0..rows {
+                            *m.add(row) = *upper.add(row);
+                            *m.add(rows + row) = *lower.add(row) * -1.0;
+                        }
+                    }
+                    None => {
+                        for row in 0..rows {
+                            *m.add(row) = *self.bounds.0.get_unchecked((row, col));
+                            *m.add(rows + row) = *self.bounds.1.get_unchecked((row, col)) * -1.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Constraints {
     /// Default number of constraint stations preallocated for a new container.
     pub const DEFAULT_CAPACITY: usize = 1000;
@@ -308,22 +471,24 @@ impl Constraints {
         Constraints {
             capacity_col,
             dim,
-            s: DMatrix::<f64>::zeros(1, capacity_col),
-            q: DMatrix::<f64>::zeros(dim, capacity_col),
-            dq: DMatrix::<f64>::zeros(dim, capacity_col),
-            ddq: DMatrix::<f64>::zeros(dim, capacity_col),
-            dddq: DMatrix::<f64>::zeros(dim, capacity_col),
-            amax: DMatrix::<f64>::from_element(1, capacity_col, f64::INFINITY),
-            acc_a: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            acc_b: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            acc_max: DMatrix::<f64>::from_element(2 * dim, capacity_col, f64::INFINITY),
-            jerk_a: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_b: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_c: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_d: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_max: DMatrix::<f64>::from_element(2 * dim, capacity_col, f64::INFINITY),
-            jerk_a_linear: DMatrix::<f64>::zeros(2 * dim, capacity_col),
-            jerk_max_linear: DMatrix::<f64>::from_element(2 * dim, capacity_col, f64::INFINITY),
+            s: Self::filled(1, capacity_col, 0.0),
+            q: Self::filled(dim, capacity_col, 0.0),
+            dq: Self::filled(dim, capacity_col, 0.0),
+            ddq: Self::filled(dim, capacity_col, 0.0),
+            // Third-order storage is materialized on first use; see
+            // `ensure_jerk_storage` and `copy_from_matrix_to_cirmatrix`.
+            dddq: Self::filled(0, capacity_col, 0.0),
+            amax: Self::filled(1, capacity_col, f64::INFINITY),
+            acc_a: Self::filled(2 * dim, capacity_col, 0.0),
+            acc_b: Self::filled(2 * dim, capacity_col, 0.0),
+            acc_max: Self::filled(2 * dim, capacity_col, f64::INFINITY),
+            jerk_a: Self::filled(0, capacity_col, 0.0),
+            jerk_b: Self::filled(0, capacity_col, 0.0),
+            jerk_c: Self::filled(0, capacity_col, 0.0),
+            jerk_d: Self::filled(0, capacity_col, 0.0),
+            jerk_max: Self::filled(0, capacity_col, f64::INFINITY),
+            jerk_a_linear: Self::filled(0, capacity_col, 0.0),
+            jerk_max_linear: Self::filled(0, capacity_col, f64::INFINITY),
             valid_rows_acc: BTreeMap::new(),
             valid_rows_jerk: BTreeMap::new(),
             valid_rows_q: BTreeMap::new(),
@@ -334,6 +499,38 @@ impl Constraints {
             len: 0,
             idx_s: 0,
         }
+    }
+
+    /// Build a `rows x cols` matrix holding `value` everywhere.
+    ///
+    /// Going through `vec!` lets zero matrices come straight from the
+    /// allocator's zeroed memory and other values from a plain fill, both of
+    /// which are far cheaper than nalgebra's element-wise constructor.
+    #[inline]
+    fn filled(rows: usize, cols: usize, value: f64) -> DMatrix<f64> {
+        DMatrix::from_vec(rows, cols, vec![value; rows * cols])
+    }
+
+    /// Allocate the third-order constraint matrices if that is still pending.
+    ///
+    /// A container that never receives third-order rows (every TOPP2/COPP2
+    /// problem) keeps these seven matrices empty, which removes most of the
+    /// memory a new container has to initialize. The first third-order call
+    /// materializes them with the shape and neutral values they would have had
+    /// from the start: `2 * dim` rows, zero coefficients, infinite bounds.
+    fn ensure_jerk_storage(&mut self) {
+        let rows = 2 * self.dim;
+        if self.jerk_a.nrows() > 0 || rows == 0 {
+            return;
+        }
+        let cols = self.capacity_col;
+        self.jerk_a = Self::filled(rows, cols, 0.0);
+        self.jerk_b = Self::filled(rows, cols, 0.0);
+        self.jerk_c = Self::filled(rows, cols, 0.0);
+        self.jerk_d = Self::filled(rows, cols, 0.0);
+        self.jerk_max = Self::filled(rows, cols, f64::INFINITY);
+        self.jerk_a_linear = Self::filled(rows, cols, 0.0);
+        self.jerk_max_linear = Self::filled(rows, cols, f64::INFINITY);
     }
 
     /// Calculate the physical column index in the circular buffer given a logical offset `col`.
@@ -421,7 +618,8 @@ impl Constraints {
     /// Number of rows currently allocated for third-order constraints.
     #[inline(always)]
     pub fn jerk_rows(&self) -> usize {
-        self.jerk_a.nrows()
+        // Not yet materialized storage still counts as its eventual `2 * dim` rows.
+        self.jerk_a.nrows().max(2 * self.dim)
     }
 
     /// Export station values in half-open interval `[idx_s_from, idx_s_to)`.
@@ -745,7 +943,7 @@ impl Constraints {
             (&mut self.jerk_max_linear, f64::INFINITY),
         ];
         for (mat, default_val) in matrices_to_move.into_iter() {
-            let mut new_mat = DMatrix::<f64>::from_element(mat.nrows(), new_capacity, default_val);
+            let mut new_mat = Self::filled(mat.nrows(), new_capacity, default_val);
             // Copy the data in two parts to handle the circular buffer wrap-around.
             new_mat
                 .columns_mut(0, len_copy)
@@ -797,16 +995,20 @@ impl Constraints {
             return Err(ConstraintError::NonIncreasingS { index: 0 });
         }
         // Check if s_new is strictly increasing
-        let check_s_new_increasing = s_new
-            .iter()
-            .zip(s_new.iter().skip(1))
-            .enumerate()
-            .find(|(_, (prev, curr))| prev >= curr);
-        if let Some((index, _)) = check_s_new_increasing {
+        let check_s_new_increasing = match contiguous_slice(&s_new) {
+            Some(values) if s_new.nrows() == 1 => values.windows(2).position(|w| w[0] >= w[1]),
+            _ => s_new
+                .iter()
+                .zip(s_new.iter().skip(1))
+                .position(|(prev, curr)| prev >= curr),
+        };
+        if let Some(index) = check_s_new_increasing {
             return Err(ConstraintError::NonIncreasingS { index });
         }
-        // Expand capacity if needed
-        self.expand_capacity(self.len + s_new.ncols() * 2);
+        // Expand capacity if needed. `expand_capacity` at least doubles whenever it
+        // has to grow, so repeated appends stay amortized without reserving twice
+        // the size of a segment that already fits.
+        self.expand_capacity(self.len + s_new.ncols());
         // Add new s values
         let start_idx = self.idx(self.len);
         Self::copy_from_matrix_to_cirmatrix(&mut self.s, &s_new, start_idx);
@@ -839,11 +1041,224 @@ impl Constraints {
             mat.resize_vertically_mut(data.nrows(), 0.0);
         }
         let ncols_mat = mat.ncols();
+        if let Some(src) = contiguous_slice(data) {
+            // Contiguous source: plain block copies instead of strided element copies.
+            let rows = data.nrows();
+            let rows_mat = mat.nrows();
+            let dst = mat.as_mut_slice();
+            let func = |start_idx: usize, ncols: usize, offset: usize| {
+                if rows == rows_mat {
+                    dst[start_idx * rows..(start_idx + ncols) * rows]
+                        .copy_from_slice(&src[offset * rows..(offset + ncols) * rows]);
+                } else {
+                    for c in 0..ncols {
+                        dst[(start_idx + c) * rows_mat..][..rows]
+                            .copy_from_slice(&src[(offset + c) * rows..][..rows]);
+                    }
+                }
+            };
+            Self::circular_process(ncols_mat, start_idx, data.ncols(), func);
+            return;
+        }
         let func = |start_idx: usize, ncols: usize, offset: usize| {
             mat.view_mut((0, start_idx), (data.nrows(), ncols))
                 .copy_from(&data.columns(offset, ncols));
         };
         Self::circular_process(ncols_mat, start_idx, data.ncols(), func);
+    }
+
+    /// Append the axial acceleration rows `ddq * a + dq * b <= acc_max` and
+    /// `-ddq * a - dq * b <= -acc_min` over `[idx_s, idx_s + ncols)`.
+    ///
+    /// Equivalent to two [`Self::with_constraint_2order`] calls whose coefficient
+    /// matrices are copies of the stored `ddq` / `dq` columns, without making
+    /// those copies. The caller has validated the interval, the bound shapes
+    /// (`dim x ncols`) and that `q`/`dq`/`ddq` are available.
+    // The mirrored rows are written as `x * -1.0`, the operation the general
+    // append applies to them, rather than as a negation.
+    #[allow(clippy::neg_multiply)]
+    pub(crate) fn append_axial_acceleration(
+        &mut self,
+        acc_max_new: &InputMatrix,
+        acc_min_new: &InputMatrix,
+        idx_s: usize,
+    ) {
+        let dim = self.dim;
+        let ncols = acc_max_new.ncols();
+        if ncols == 0 || dim == 0 {
+            return;
+        }
+        let start_idx = self.idx(idx_s - self.idx_s);
+        let capacity = self.capacity_col;
+        let rows_q = self.dq.nrows();
+        let (dq, ddq) = (self.dq.as_slice(), self.ddq.as_slice());
+        // Row bookkeeping first, exactly as two successive appends of `dim`
+        // rows would leave it; the data is then written in a single sweep.
+        for _ in 0..2 {
+            Self::update_valid_rows(
+                &mut self.valid_rows_acc,
+                idx_s,
+                idx_s + ncols,
+                dim,
+                ModeUpdateValidRows::AddValues,
+            );
+            Self::merge_valid_rows(&mut self.valid_rows_acc, idx_s, idx_s + ncols);
+        }
+        // Leaves overlapping the interval; merging may have joined the outer
+        // ones with equal neighbours, so they are clipped to the interval.
+        let idx_s_end = idx_s + ncols;
+        fn leaves(
+            valid_rows: &ValidRows,
+            idx_s: usize,
+            idx_s_end: usize,
+        ) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+            valid_rows
+                .range((Excluded(idx_s), Unbounded))
+                .take_while(move |&(_, &(left, _))| left < idx_s_end)
+                .map(move |(&right, &(left, rows))| (left.max(idx_s), right.min(idx_s_end), rows))
+        }
+        let rows_needed = leaves(&self.valid_rows_acc, idx_s, idx_s_end)
+            .map(|(_, _, rows)| rows)
+            .max()
+            .unwrap_or(0);
+        for mat in [&mut self.acc_a, &mut self.acc_b, &mut self.acc_max] {
+            if mat.nrows() < rows_needed {
+                mat.resize_vertically_mut(rows_needed, 0.0);
+            }
+        }
+        let rows_mat = self.acc_a.nrows();
+        let ncols_mat = self.acc_a.ncols();
+        let acc_a = self.acc_a.as_mut_slice();
+        let acc_b = self.acc_b.as_mut_slice();
+        let acc_max = self.acc_max.as_mut_slice();
+        let bounds = (input_columns(acc_max_new), input_columns(acc_min_new));
+        for (idx_s_left, idx_s_right, num_valid_rows) in
+            leaves(&self.valid_rows_acc, idx_s, idx_s_end)
+        {
+            let idx_left = idx_s_left - idx_s;
+            let idx_right = idx_s_right - idx_s;
+            // The upper-bound rows sit directly above the lower-bound rows.
+            let row_from = num_valid_rows - 2 * dim;
+            let func = |start_idx_: usize, ncols_part: usize, offset: usize| {
+                if ncols_part == 0 {
+                    return;
+                }
+                let col_from = idx_left + offset;
+                // Every column of this segment is checked here once, so the
+                // sweep below can index without per-column bounds checks.
+                let last_dst = (start_idx_ + ncols_part - 1) * rows_mat + row_from;
+                // Largest derivative column the segment reads: the last one,
+                // or the last physical column when the segment wraps past it.
+                let physical_first = start_idx + col_from;
+                let physical_last = physical_first + ncols_part - 1;
+                let last_src = (if physical_first >= capacity {
+                    physical_last - capacity
+                } else {
+                    physical_last.min(capacity - 1)
+                }) * rows_q;
+                assert!(
+                    last_dst + 2 * dim <= acc_a.len()
+                        && last_dst + 2 * dim <= acc_b.len()
+                        && last_dst + 2 * dim <= acc_max.len()
+                        && last_src + dim <= dq.len()
+                        && last_src + dim <= ddq.len()
+                );
+                // The bound views may come from a user implementation of a
+                // safe trait, so their shape is verified here rather than
+                // trusted: the unchecked element access relies on it.
+                assert!(
+                    acc_max_new.nrows() >= dim
+                        && acc_min_new.nrows() >= dim
+                        && acc_max_new.ncols() >= col_from + ncols_part
+                        && acc_min_new.ncols() >= col_from + ncols_part,
+                    "axial acceleration bounds do not have the shape dim x ncols"
+                );
+                let columns = match bounds {
+                    (Some(upper), Some(lower))
+                        if upper.holds_columns(dim, col_from + ncols_part)
+                            && lower.holds_columns(dim, col_from + ncols_part) =>
+                    {
+                        Some((upper, lower))
+                    }
+                    _ => None,
+                };
+                let segment = AxialAccSegment {
+                    ncols: ncols_part,
+                    col_from,
+                    src_start: start_idx,
+                    src_capacity: capacity,
+                    src_rows: rows_q,
+                    dst_from: start_idx_ * rows_mat + row_from,
+                    dst_rows: rows_mat,
+                    dq,
+                    ddq,
+                    columns,
+                    bounds: (acc_max_new, acc_min_new),
+                };
+                // SAFETY: the assertion above covers the last destination
+                // column and the largest derivative column of the segment,
+                // and with them every column before. `physical_first` is below
+                // `2 * capacity`, so one subtraction wraps it, as `write`
+                // does. `columns` is only `Some` when both bounds
+                // hold `col_from + ncols_part` columns of `dim` rows; otherwise
+                // the bounds have the shape `dim x ncols` by the caller's
+                // contract.
+                unsafe {
+                    // Passing the row count as a literal for the common small
+                    // dimensions lets the row loops unroll.
+                    match dim {
+                        1 => segment.write(1, acc_a, acc_b, acc_max),
+                        2 => segment.write(2, acc_a, acc_b, acc_max),
+                        3 => segment.write(3, acc_a, acc_b, acc_max),
+                        4 => segment.write(4, acc_a, acc_b, acc_max),
+                        5 => segment.write(5, acc_a, acc_b, acc_max),
+                        6 => segment.write(6, acc_a, acc_b, acc_max),
+                        7 => segment.write(7, acc_a, acc_b, acc_max),
+                        _ => segment.write(dim, acc_a, acc_b, acc_max),
+                    }
+                }
+            };
+            Self::circular_process(ncols_mat, start_idx + idx_left, idx_right - idx_left, func);
+        }
+    }
+
+    /// Tighten `amax` over `[idx_s, idx_s + amax_row.len())` with one candidate per station.
+    ///
+    /// This is the fusion step of [`Self::with_constraint_1order`] for an input
+    /// that has already been reduced to its column minima.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    pub(crate) fn fuse_amax_row(
+        &mut self,
+        amax_row: &[f64],
+        idx_s: usize,
+    ) -> Result<(), ConstraintError> {
+        if amax_row.is_empty() {
+            return Ok(());
+        }
+        // Same reduction as `RowDVector::min`: keep the accumulator while it is `<=`.
+        let mut smallest = amax_row[0];
+        for &v in &amax_row[1..] {
+            if !(smallest <= v) {
+                smallest = v;
+            }
+        }
+        if smallest <= 0.0 {
+            return Err(ConstraintError::NonPositiveA);
+        }
+        let start_idx = self.idx(idx_s - self.idx_s);
+        let ncols_mat = self.amax.ncols();
+        let rows = self.amax.nrows();
+        let amax = self.amax.as_mut_slice();
+        let func = |start_idx_: usize, ncols: usize, offset: usize| {
+            for (a_self, &a_new) in amax[start_idx_ * rows..(start_idx_ + ncols) * rows]
+                .iter_mut()
+                .zip(&amax_row[offset..offset + ncols])
+            {
+                *a_self = a_self.min(a_new);
+            }
+        };
+        Self::circular_process(ncols_mat, start_idx, amax_row.len(), func);
+        Ok(())
     }
 
     /// Execute a callback over a circular column interval as up to two segments.
@@ -1254,6 +1669,13 @@ impl Constraints {
         if amax_new.ncols() == 0 || amax_new.nrows() == 0 {
             return Ok(self);
         }
+        // A single densely stored row is its own column minimum.
+        if amax_new.nrows() == 1
+            && let Some(amax_row) = contiguous_slice(&amax_new)
+        {
+            self.fuse_amax_row(amax_row, idx_s)?;
+            return Ok(self);
+        }
         let amax_row: RowDVector<f64> = RowDVector::from_iterator(
             amax_new.ncols(),
             amax_new.column_iter().map(|col| col.min()),
@@ -1439,6 +1861,7 @@ impl Constraints {
             self.valid_ids_linear_jerk = (0, 0);
         }
         // Add new third-order constraints
+        self.ensure_jerk_storage();
         let start_idx = self.idx(idx_s - self.idx_s);
 
         Self::update_valid_rows(
@@ -1529,6 +1952,7 @@ impl Constraints {
 
         // Record the floor so `stationary_constraint_topp3` floors the same quantity.
         self.a_linearization_floor = a_linearization_floor;
+        self.ensure_jerk_storage();
 
         let a_linear_half = a_linear
             .iter()
@@ -1657,6 +2081,7 @@ impl Constraints {
 
         // Record the floor so `stationary_constraint_topp3` floors the same quantity.
         self.a_linearization_floor = a_linearization_floor;
+        self.ensure_jerk_storage();
 
         let n = a_linear.len();
         let ordinary_interval_end = n - 1 - num_stationary.1;
@@ -2616,69 +3041,397 @@ impl Constraints {
 
         Ok(alpha)
     }
+}
 
-    /// Expand second-order TOPP2 constraints at edge `idx_s -> idx_s+1` into linear form.
+/// Read-only cursor over the first- and second-order rows used by the TOPP2
+/// reachability sweeps.
+///
+/// The sweeps visit stations consecutively. The cursor therefore borrows the
+/// backing buffers once as plain slices and remembers the row-validity leaf of
+/// the station it visited last, instead of searching the validity map and
+/// building matrix views for every station.
+pub(crate) struct Topp2Rows<'a> {
+    s: &'a [f64],
+    amax: &'a [f64],
+    amax_rows: usize,
+    acc_a: &'a [f64],
+    acc_b: &'a [f64],
+    acc_max: &'a [f64],
+    acc_rows: usize,
+    valid_rows_acc: &'a ValidRows,
+    capacity_col: usize,
+    head_col: usize,
+    idx_s: usize,
+    /// Cached validity leaf: stations in `[leaf.0, leaf.1)` have `leaf.2` rows.
+    leaf: (usize, usize, usize),
+    /// Cached stretch `(lo, hi, col_lo, rows)`: the stations in `[lo, hi)` lie
+    /// in one validity leaf with `rows` rows each and in consecutive physical
+    /// columns starting at `col_lo`. Empty (`lo == hi`) when nothing is cached.
+    run: (usize, usize, usize, usize),
+    /// Scratch of [`normalized_block`]: `(|a| bits, |b| bits, scale)` per row.
+    norm_memo: [(u64, u64, f64); NORM_MEMO_LEN],
+}
+
+impl<'a> Topp2Rows<'a> {
+    /// Physical column of global station id `idx_s`.
+    #[inline(always)]
+    fn col(&self, idx_s: usize) -> usize {
+        let col = self.head_col + (idx_s - self.idx_s);
+        if col >= self.capacity_col {
+            col - self.capacity_col
+        } else {
+            col
+        }
+    }
+
+    /// First-order bound `amax[idx_s]`; same value as [`Constraints::amax_unchecked`].
+    #[inline(always)]
+    pub(crate) fn amax(&self, idx_s: usize) -> f64 {
+        self.amax[self.col(idx_s) * self.amax_rows]
+    }
+
+    /// Number of valid second-order rows at `idx_s`.
+    #[inline(always)]
+    fn rows_at(&mut self, idx_s: usize) -> usize {
+        if idx_s < self.leaf.0 || idx_s >= self.leaf.1 {
+            self.leaf = match self
+                .valid_rows_acc
+                .range((Excluded(idx_s), Unbounded))
+                .next()
+            {
+                Some((&right, &(left, rows))) => (left, right, rows),
+                None => (0, 0, 0),
+            };
+        }
+        self.leaf.2
+    }
+
+    /// Columns and row counts of edge `idx_s -> idx_s+1`, as
+    /// `(col(idx_s), col(idx_s + 1), rows_at(idx_s), rows_at(idx_s + 1))`.
     ///
-    /// # Output format
-    /// Push tuples `(coef_left, coef_right, rhs)` into `a_b`.
+    /// A sweep spends nearly all of its steps inside one validity leaf and
+    /// away from the wrap of the circular buffer. There both stations follow
+    /// from the cached stretch by an offset.
+    #[inline(always)]
+    fn edge(&mut self, idx_s: usize) -> (usize, usize, usize, usize) {
+        let (lo, hi, col_lo, rows) = self.run;
+        if idx_s >= lo && idx_s + 1 < hi {
+            let col = col_lo + (idx_s - lo);
+            (col, col + 1, rows, rows)
+        } else {
+            self.edge_uncached(idx_s)
+        }
+    }
+
+    /// [`Self::edge`] from the validity map, remembering the stretch around
+    /// `idx_s` for the steps that follow.
+    #[cold]
+    #[inline(never)]
+    fn edge_uncached(&mut self, idx_s: usize) -> (usize, usize, usize, usize) {
+        let col_curr = self.col(idx_s);
+        let col_next = self.col(idx_s + 1);
+        let rows_curr = self.rows_at(idx_s);
+        let (leaf_lo, leaf_hi, leaf_rows) = self.leaf;
+        let rows_next = self.rows_at(idx_s + 1);
+        // Stations before `wrap_at` sit in the columns from `head_col` on, the
+        // later ones in the columns from 0 on; see `col`.
+        let wrap_at = self
+            .idx_s
+            .saturating_add(self.capacity_col.saturating_sub(self.head_col));
+        let (seg_lo, seg_hi, seg_col) = if idx_s < wrap_at {
+            (self.idx_s, wrap_at, self.head_col)
+        } else {
+            (wrap_at, self.idx_s.saturating_add(self.capacity_col), 0)
+        };
+        let (lo, hi) = (leaf_lo.max(seg_lo), leaf_hi.min(seg_hi));
+        self.run = if self.head_col <= self.capacity_col && lo <= idx_s && idx_s < hi {
+            (lo, hi, seg_col + (lo - seg_lo), leaf_rows)
+        } else {
+            (0, 0, 0, 0)
+        };
+        (col_curr, col_next, rows_curr, rows_next)
+    }
+
+    /// Visit the second-order TOPP2 rows of edge `idx_s -> idx_s+1` in linear form.
+    ///
+    /// Rows are passed as `(coef_left, coef_right, rhs)`:
     /// - `REV = false`: `coef_left * a[idx_s] + coef_right * a[idx_s+1] <= rhs`
     /// - `REV = true`:  `coef_left * a[idx_s+1] + coef_right * a[idx_s] <= rhs`
     ///
-    /// The function appends rows and does not clear `a_b`.
+    /// The rows of station `idx_s` come first, then those of `idx_s + 1`; rows
+    /// with a non-finite bound are skipped. Returns an upper bound on the
+    /// number of rows visited.
+    #[inline(always)]
+    fn for_each_acc_topp2<const REV: bool>(
+        &mut self,
+        idx_s: usize,
+        mut reserve: impl FnMut(usize),
+        mut visit: impl FnMut(f64, f64, f64),
+    ) {
+        let (col_curr, col_next, rows_curr, rows_next) = self.edge(idx_s);
+        let ds_double_down = 0.5 / (self.s[col_next] - self.s[col_curr]);
+        reserve(rows_curr + rows_next);
+        let from = col_curr * self.acc_rows;
+        for ((&acc_a, &acc_b), &acc_max) in self.acc_a[from..from + rows_curr]
+            .iter()
+            .zip(&self.acc_b[from..from + rows_curr])
+            .zip(&self.acc_max[from..from + rows_curr])
+        {
+            // acc_a * a_curr + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
+            if acc_max.is_finite() {
+                let acc_b_scaled = acc_b * ds_double_down;
+                if REV {
+                    visit(acc_b_scaled, acc_a - acc_b_scaled, acc_max)
+                } else {
+                    visit(acc_a - acc_b_scaled, acc_b_scaled, acc_max)
+                }
+            }
+        }
+        let from = col_next * self.acc_rows;
+        for ((&acc_a, &acc_b), &acc_max) in self.acc_a[from..from + rows_next]
+            .iter()
+            .zip(&self.acc_b[from..from + rows_next])
+            .zip(&self.acc_max[from..from + rows_next])
+        {
+            // acc_a * a_next + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
+            if acc_max.is_finite() {
+                let acc_b_scaled = acc_b * ds_double_down;
+                if REV {
+                    visit(acc_a + acc_b_scaled, -acc_b_scaled, acc_max)
+                } else {
+                    visit(-acc_b_scaled, acc_a + acc_b_scaled, acc_max)
+                }
+            }
+        }
+    }
+
+    /// Pass the rows of edge `idx_s -> idx_s+1` to `visit` without storing them.
+    #[inline(always)]
+    pub(crate) fn visit_acc_topp2<const REV: bool>(
+        &mut self,
+        idx_s: usize,
+        visit: impl FnMut(f64, f64, f64),
+    ) {
+        self.for_each_acc_topp2::<REV>(idx_s, |_| {}, visit);
+    }
+
+    /// Append the rows of edge `idx_s -> idx_s+1` to `a_b`.
+    #[inline(always)]
     pub(crate) fn fill_acc_topp2<const REV: bool>(
-        &self,
+        &mut self,
         a_b: &mut Vec<(f64, f64, f64)>,
         idx_s: usize,
     ) {
-        let ds_double_down = 0.5 / (self.s_unchecked(idx_s + 1) - self.s_unchecked(idx_s));
-        let (acc_a_curr, acc_b_curr, acc_max_curr) = self.acc_constraints_unchecked(idx_s);
-        let (acc_a_next, acc_b_next, acc_max_next) = self.acc_constraints_unchecked(idx_s + 1);
-        if REV {
-            for (&acc_a, &acc_b, &acc_max) in
-                izip!(acc_a_curr.iter(), acc_b_curr.iter(), acc_max_curr.iter())
-            {
-                // acc_a * a_curr + acc_b * b_curr <= acc_max
+        let a_b = std::cell::RefCell::new(a_b);
+        self.for_each_acc_topp2::<REV>(
+            idx_s,
+            |n| a_b.borrow_mut().reserve(n),
+            |a, b, c| a_b.borrow_mut().push((a, b, c)),
+        );
+    }
+
+    /// Append the unit-normalized rows of edge `idx_s -> idx_s+1` to `a_b` and
+    /// pass each of them to `visit` as it is produced.
+    ///
+    /// Same rows, in the same order, as [`Self::fill_acc_topp2`] followed by
+    /// `normalize_lp2d`. The scale of a row depends only on the magnitudes of
+    /// its two coefficients, and two-sided bounds store each row a second time
+    /// with the signs reversed, half a block further down. Such a row reuses
+    /// the scale of its partner instead of taking the square root and the
+    /// reciprocal again.
+    #[inline(always)]
+    pub(crate) fn fill_acc_topp2_normalized<const REV: bool, V: Topp2RowVisitor>(
+        &mut self,
+        a_b: &mut Vec<(f64, f64, f64)>,
+        idx_s: usize,
+        visitor: &mut V,
+    ) {
+        let (col_curr, col_next, rows_curr, rows_next) = self.edge(idx_s);
+        let ds_double_down = 0.5 / (self.s[col_next] - self.s[col_curr]);
+        a_b.reserve(rows_curr + rows_next);
+        // At most `rows_curr + rows_next` rows follow, and room for them has
+        // just been reserved, so they are written without a capacity check each.
+        let start = a_b.len();
+        let mut emit = RowEmitter {
+            buffer: a_b.as_mut_ptr(),
+            len: start,
+            end: start + rows_curr + rows_next,
+            visitor,
+        };
+        let memo = &mut self.norm_memo;
+        let from = col_curr * self.acc_rows;
+        normalized_block(
+            &self.acc_a[from..from + rows_curr],
+            &self.acc_b[from..from + rows_curr],
+            &self.acc_max[from..from + rows_curr],
+            memo,
+            |acc_a, acc_b| {
                 // acc_a * a_curr + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
-                // acc_b * ds_double_down * a_next + (acc_a - acc_b * ds_double_down) * a_curr <= acc_max
-                if acc_max.is_finite() {
-                    let acc_b_scaled = acc_b * ds_double_down;
-                    a_b.push((acc_b_scaled, acc_a - acc_b_scaled, acc_max));
+                let acc_b_scaled = acc_b * ds_double_down;
+                if REV {
+                    (acc_b_scaled, acc_a - acc_b_scaled)
+                } else {
+                    (acc_a - acc_b_scaled, acc_b_scaled)
                 }
-            }
-            for (&acc_a, &acc_b, &acc_max) in
-                izip!(acc_a_next.iter(), acc_b_next.iter(), acc_max_next.iter())
-            {
-                // acc_a * a_next + acc_b * b_curr <= acc_max
+            },
+            &mut emit,
+        );
+        let from = col_next * self.acc_rows;
+        normalized_block(
+            &self.acc_a[from..from + rows_next],
+            &self.acc_b[from..from + rows_next],
+            &self.acc_max[from..from + rows_next],
+            memo,
+            |acc_a, acc_b| {
                 // acc_a * a_next + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
-                // (acc_a +acc_b * ds_double_down) * a_next - acc_b * ds_double_down *a_curr <= acc_max
-                if acc_max.is_finite() {
-                    let acc_b_scaled = acc_b * ds_double_down;
-                    a_b.push((acc_a + acc_b_scaled, -acc_b_scaled, acc_max));
+                let acc_b_scaled = acc_b * ds_double_down;
+                if REV {
+                    (acc_a + acc_b_scaled, -acc_b_scaled)
+                } else {
+                    (-acc_b_scaled, acc_a + acc_b_scaled)
                 }
-            }
+            },
+            &mut emit,
+        );
+        let len = emit.len;
+        // SAFETY: the elements `start..len` were initialized above.
+        unsafe { a_b.set_len(len) };
+    }
+}
+
+/// Receiver of the rows produced by [`Topp2Rows::fill_acc_topp2_normalized`].
+///
+/// A trait rather than a closure so that implementations can mark `visit`
+/// `#[inline(always)]`: the row loops call it from several places, and left to
+/// its own judgement the compiler turns a larger body into a call per row.
+pub(crate) trait Topp2RowVisitor {
+    /// Take one unit-normalized row `(a, b, c)`.
+    fn visit(&mut self, row: (f64, f64, f64));
+}
+
+/// Output position of [`Topp2Rows::fill_acc_topp2_normalized`] in the row buffer.
+struct RowEmitter<'v, V: Topp2RowVisitor> {
+    buffer: *mut (f64, f64, f64),
+    len: usize,
+    end: usize,
+    visitor: &'v mut V,
+}
+
+impl<V: Topp2RowVisitor> RowEmitter<'_, V> {
+    #[inline(always)]
+    fn emit(&mut self, row: (f64, f64, f64)) {
+        debug_assert!(self.len < self.end);
+        let _ = self.end;
+        // SAFETY: the caller reserved room up to `end`, and at most that many
+        // rows are emitted.
+        unsafe { self.buffer.add(self.len).write(row) };
+        self.len += 1;
+        self.visitor.visit(row);
+    }
+}
+
+/// Largest half block for which [`normalized_block`] pairs rows.
+const NORM_MEMO_LEN: usize = 16;
+
+/// Emit the unit-normalized rows of one station block.
+///
+/// `coefficients(acc_a, acc_b)` gives the two coefficients of a row. Rows with
+/// a non-finite bound are skipped. The first half of the block records the
+/// scale of each row in `memo`; a row of the second half whose coefficients
+/// have the same magnitudes as its partner's takes the scale from there.
+#[inline(always)]
+fn normalized_block<V: Topp2RowVisitor>(
+    acc_a: &[f64],
+    acc_b: &[f64],
+    acc_max: &[f64],
+    memo: &mut [(u64, u64, f64); NORM_MEMO_LEN],
+    coefficients: impl Fn(f64, f64) -> (f64, f64),
+    out: &mut RowEmitter<'_, V>,
+) {
+    const MAGNITUDE: u64 = !(1 << 63);
+    // NaN stands for "no direction": the row becomes all zeros.
+    #[inline(always)]
+    fn scale_of(a: f64, b: f64) -> f64 {
+        let norm = (a * a + b * b).sqrt();
+        if norm > 0.0 && norm.is_finite() {
+            1.0 / norm
         } else {
-            for (&acc_a, &acc_b, &acc_max) in
-                izip!(acc_a_curr.iter(), acc_b_curr.iter(), acc_max_curr.iter())
-            {
-                // acc_a * a_curr + acc_b * b_curr <= acc_max
-                // acc_a * a_curr + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
-                // acc_b * ds_double_down * a_next + (acc_a - acc_b * ds_double_down) * a_curr <= acc_max
-                if acc_max.is_finite() {
-                    let acc_b_scaled = acc_b * ds_double_down;
-                    a_b.push((acc_a - acc_b_scaled, acc_b_scaled, acc_max));
-                }
+            f64::NAN
+        }
+    }
+    #[inline(always)]
+    fn scaled(a: f64, b: f64, c: f64, scale: f64) -> (f64, f64, f64) {
+        if scale.is_nan() {
+            (0.0, 0.0, 0.0)
+        } else {
+            (a * scale, b * scale, c * scale)
+        }
+    }
+    let rows = acc_max.len();
+    let (acc_a, acc_b) = (&acc_a[..rows], &acc_b[..rows]);
+    let half = rows / 2;
+    if !rows.is_multiple_of(2) || half > NORM_MEMO_LEN {
+        for row in 0..rows {
+            if acc_max[row].is_finite() {
+                let (a, b) = coefficients(acc_a[row], acc_b[row]);
+                out.emit(scaled(a, b, acc_max[row], scale_of(a, b)));
             }
-            for (&acc_a, &acc_b, &acc_max) in
-                izip!(acc_a_next.iter(), acc_b_next.iter(), acc_max_next.iter())
-            {
-                // acc_a * a_next + acc_b * b_curr <= acc_max
-                // acc_a * a_next + acc_b * (a_next - a_curr) * ds_double_down <= acc_max
-                // (acc_a +acc_b * ds_double_down) * a_next - acc_b * ds_double_down *a_curr <= acc_max
-                if acc_max.is_finite() {
-                    let acc_b_scaled = acc_b * ds_double_down;
-                    a_b.push((-acc_b_scaled, acc_a + acc_b_scaled, acc_max));
-                }
-            }
+        }
+        return;
+    }
+    let memo = &mut memo[..half];
+    for row in 0..half {
+        // Recorded for skipped rows as well, so the second half never reads a
+        // stale entry.
+        let (a, b) = coefficients(acc_a[row], acc_b[row]);
+        let key = (a.to_bits() & MAGNITUDE, b.to_bits() & MAGNITUDE);
+        // `scale_of` and `scaled` in one: the test on the norm decides both
+        // the scale and the form of the row, so it is taken once.
+        let norm = (a * a + b * b).sqrt();
+        let (scale, unit_row) = if norm > 0.0 && norm.is_finite() {
+            let scale = 1.0 / norm;
+            (scale, (a * scale, b * scale, acc_max[row] * scale))
+        } else {
+            (f64::NAN, (0.0, 0.0, 0.0))
+        };
+        memo[row] = (key.0, key.1, scale);
+        if acc_max[row].is_finite() {
+            out.emit(unit_row);
+        }
+    }
+    for row in half..rows {
+        if acc_max[row].is_finite() {
+            let (a, b) = coefficients(acc_a[row], acc_b[row]);
+            let (key_a, key_b, scale) = memo[row - half];
+            let scale = if (a.to_bits() & MAGNITUDE, b.to_bits() & MAGNITUDE) == (key_a, key_b) {
+                scale
+            } else {
+                scale_of(a, b)
+            };
+            out.emit(scaled(a, b, acc_max[row], scale));
+        }
+    }
+}
+
+impl Constraints {
+    /// Borrow the TOPP2 row data for a sequential sweep; see [`Topp2Rows`].
+    #[inline]
+    pub(crate) fn topp2_rows(&self) -> Topp2Rows<'_> {
+        Topp2Rows {
+            s: self.s.as_slice(),
+            amax: self.amax.as_slice(),
+            amax_rows: self.amax.nrows(),
+            acc_a: self.acc_a.as_slice(),
+            acc_b: self.acc_b.as_slice(),
+            acc_max: self.acc_max.as_slice(),
+            acc_rows: self.acc_a.nrows(),
+            valid_rows_acc: &self.valid_rows_acc,
+            capacity_col: self.capacity_col,
+            head_col: self.head_col,
+            idx_s: self.idx_s,
+            leaf: (0, 0, 0),
+            run: (0, 0, 0, 0),
+            norm_memo: [(0, 0, 0.0); NORM_MEMO_LEN],
         }
     }
 }
@@ -3144,6 +3897,74 @@ mod tests {
         );
         println_validrows(&robot.constraints.valid_rows_acc);
 
+        Ok(())
+    }
+
+    /// The cached stretch of [`Topp2Rows::edge`] must give the columns and row
+    /// counts of the plain lookups for every edge, in any visiting order, also
+    /// across validity leaves and across the wrap of the circular buffer.
+    #[test]
+    fn topp2_rows_edge_matches_plain_lookups() -> Result<(), ConstraintError> {
+        let mut constraints = Constraints::with_capacity(1, 8);
+        let s: Vec<f64> = (0..8).map(|k| k as f64).collect();
+        constraints.with_s(s.as_slice())?;
+        let block = |ncols: usize| DMatrix::from_element(1, ncols, 1.0);
+        // Rows on stations 0..8, a second row on 2..5: three leaves.
+        constraints.with_constraint_2order(
+            &block(8).as_view(),
+            &block(8).as_view(),
+            &block(8).as_view(),
+            0,
+            false,
+        )?;
+        constraints.with_constraint_2order(
+            &block(3).as_view(),
+            &block(3).as_view(),
+            &block(3).as_view(),
+            2,
+            false,
+        )?;
+        // Drop three stations and append three: the buffer wraps.
+        constraints.pop_front(ModePopConstraints::PopNCols(3));
+        constraints.with_s([8.0, 9.0, 10.0].as_slice())?;
+        constraints.with_constraint_2order(
+            &block(2).as_view(),
+            &block(2).as_view(),
+            &block(2).as_view(),
+            8,
+            false,
+        )?;
+        assert!(constraints.head_col > 0, "the fixture must wrap");
+        assert!(
+            constraints.valid_rows_acc.len() > 2,
+            "the fixture needs several leaves"
+        );
+
+        let (first, last) = (constraints.idx_s, constraints.idx_s + constraints.len - 1);
+        let plain = |idx_s: usize| {
+            let mut rows = constraints.topp2_rows();
+            (
+                rows.col(idx_s),
+                rows.col(idx_s + 1),
+                rows.rows_at(idx_s),
+                rows.rows_at(idx_s + 1),
+            )
+        };
+        let forward: Vec<usize> = (first..last).collect();
+        let backward: Vec<usize> = (first..last).rev().collect();
+        let mut mixed = forward.clone();
+        mixed.extend(backward.iter().step_by(2));
+        mixed.extend(forward.iter().step_by(3));
+        let mut wrapped = false;
+        for order in [forward, backward, mixed] {
+            let mut rows = constraints.topp2_rows();
+            for idx_s in order {
+                let edge = rows.edge(idx_s);
+                assert_eq!(edge, plain(idx_s), "edge {idx_s}");
+                wrapped |= edge.1 < edge.0;
+            }
+        }
+        assert!(wrapped, "no edge crossed the wrap");
         Ok(())
     }
 
